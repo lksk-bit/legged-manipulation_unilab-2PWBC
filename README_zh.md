@@ -60,6 +60,11 @@ CUDA_VISIBLE_DEVICES=0 bash train_2pwbc.sh --task go2 \
 
 用 `--task l1w` 切换到 L1-W。三个数字依次为并行环境数、Stage 1 更新数和 Stage 2 追加更新数。启动脚本使用 Stage 1 的最终 checkpoint 初始化 Stage 2，并输出 `logs/2pwbc-mujoco/` 下的两个运行目录。
 
+以下参数可加在训练命令末尾，对两个阶段都生效。
+
+- `env.domain_rand.enabled=false` 关闭域随机化（默认开启）。
+- `env.domain_rand.randomize_action_delay=true` 开启随机动作延迟（默认关闭，需开启域随机化）。
+
 - **Stage 1** 固定机械臂，训练底盘策略跟踪速度、俯仰和横滚指令。
 - **Stage 2** 启用机械臂策略，联合训练两个策略完成移动与末端跟踪。回放时由两个策略直接控制 MuJoCo。
 - **L1-W** 在腿和机械臂的关节位置目标之外增加四个轮速目标，并使用随速度指令启停的步态时钟。

@@ -90,6 +90,9 @@ env:
   curriculum_config:
     enable: false
   domain_rand:
+    enabled: true
+    randomize_action_delay: false
+    action_delay_probability: 0.5
     randomize_base_mass: false
     added_mass_range:
     - -1.0

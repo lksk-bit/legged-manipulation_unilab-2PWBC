@@ -60,8 +60,7 @@ env:
     # Position gains apply to the leg actuators. Wheels retain MJCF velocity gains.
     leg_kp: 40.0
     leg_kd: 1.0
-    # Low-pass raw leg target only when the commanded body velocity is zero.
-    stand_action_smoothing: 0.75
+    stand_action_smoothing: 0.0
     # RoboDuet cooperative policy: the six arm outputs are joint-position
     # residuals around the XML default pose.  Do not route them through IK.
     arm_action_mode: raw
@@ -90,6 +89,9 @@ env:
   curriculum_config:
     enable: false
   domain_rand:
+    enabled: true
+    randomize_action_delay: false
+    action_delay_probability: 0.5
     randomize_base_mass: false
     added_mass_range:
     - -1.0

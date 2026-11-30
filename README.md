@@ -60,6 +60,11 @@ CUDA_VISIBLE_DEVICES=0 bash train_2pwbc.sh --task go2 \
 
 Choose `--task l1w` for L1-W. The three numbers set the parallel environments, Stage 1 updates, and additional Stage 2 updates. The launcher initializes Stage 2 from the final Stage 1 checkpoint and prints both run directories under `logs/2pwbc-mujoco/`.
 
+Append these overrides to the training command. They apply to both stages.
+
+- `env.domain_rand.enabled=false` disables domain randomization (default `true`).
+- `env.domain_rand.randomize_action_delay=true` enables random action delay (default `false`; requires DR).
+
 - **Stage 1** freezes the arm while the locomotion policy learns to follow velocity, pitch, and roll commands.
 - **Stage 2** enables the arm policy and trains both policies on locomotion and end-effector tracking. At playback, the policies control MuJoCo directly.
 - **L1-W** adds four wheel velocity targets to the leg and arm position targets and uses a command-gated gait clock.

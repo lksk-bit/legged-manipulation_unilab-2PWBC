@@ -98,7 +98,7 @@ reward:
     params: {name: dof_pos_limits}
   stand_still:
     func: ${reward_implementation.mujoco}
-    weight: -1.0
+    weight: -0.0
     params:
       name: stand_still
   stand_action_rate:

@@ -197,13 +197,12 @@ env:
   imagined_reward_class: ${reward_implementation.imagined}
   stage2_disabled_rewards: [raibert_heuristic]
   reward_parameters:
-    pitch_penalty_sigma: 0.1
-    roll_penalty_sigma: 0.25
-    attitude_penalty_min_ratios:
-      lin_vel_z: 0.5
-      ang_vel_xy: 0.2
-      base_height: 0.01
-      leg_pose: 0.05
+    leg_pose_center_ratio: 0.1
+    # Hip, thigh, calf tolerances in radians.
+    leg_pose_stand_tolerance: [0.16, 0.15, 0.22]
+    leg_pose_move_tolerance: [0.18, 0.22, 0.36]
+    # Forward/lateral speed in m/s, yaw rate in rad/s.
+    leg_pose_full_motion_command: [0.45, 0.20, 0.45]
     tracking_sigma: 0.25
     base_height_target: 0.28
     terminal_body_height: 0.26
