@@ -29,7 +29,7 @@ class StateLayout:
         self.collision = slice(self.torque.stop, self.torque.stop + 8)
         self.touch = slice(self.collision.stop, self.collision.stop + len(_ARM_TOUCH_SENSORS))
         self.state_dim = self.touch.stop
-        self.control_widths = (joint_count,) * 5 + (2, 1)
+        self.control_widths = (joint_count,) * 5 + (2, 1, 1)
 
 
 # Keep the existing Go2 layout available to its callers.
@@ -188,6 +188,7 @@ class TaskBridge:
                 a._unclipped_target,
                 a._previous_unclipped_target,
                 self.command.plan_raw,
+                a.action_delayed[:, None],
                 a._has_previous_leg_target[:, None],
             ),
             axis=-1,

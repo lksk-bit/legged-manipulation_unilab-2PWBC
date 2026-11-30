@@ -157,6 +157,13 @@ class Go2ArmIKAction(ActionTerm):
         self._last_last_unclipped_target = np.zeros_like(self._raw_actions)
         self._leg_target_clip_fraction = np.zeros(env.num_envs, dtype=dtype)
         self._has_previous_leg_target = np.zeros(env.num_envs, dtype=bool)
+        self._fixed_action_delay = cfg_task.control_config.simulate_action_latency
+        dr = cfg_task.domain_rand
+        self._randomize_action_delay = dr.get("enabled", True) and dr.get("randomize_action_delay", False)
+        self._action_delay_probability = float(dr.get("action_delay_probability", 0.5))
+        if not 0.0 <= self._action_delay_probability <= 1.0:
+            raise ValueError("domain_rand.action_delay_probability must be in [0, 1]")
+        self.action_delayed = np.full(env.num_envs, self._fixed_action_delay, dtype=bool)
         self._stand_action_smoothing = float(cfg_task.control_config.stand_action_smoothing)
         if not 0.0 <= self._stand_action_smoothing < 1.0:
             raise ValueError("control_config.stand_action_smoothing must be in [0, 1)")
@@ -180,6 +187,10 @@ class Go2ArmIKAction(ActionTerm):
         self._last_last_unclipped_target[ids] = 0.0
         self._leg_target_clip_fraction[ids] = 0.0
         self._has_previous_leg_target[ids] = False
+        if self._randomize_action_delay:
+            self.action_delayed[ids] = (
+                self._env.rng.random(self.action_delayed[ids].shape) < self._action_delay_probability
+            )
 
     def process_actions(self, actions: np.ndarray) -> None:
         if actions.shape != (self.num_envs, self._action_dim):
@@ -193,11 +204,11 @@ class Go2ArmIKAction(ActionTerm):
         self._raw_actions[:] = actions
         if self._task_cfg.arm_stage.freeze_arm_joints:
             self._raw_actions[:, self._arm_start:] = 0.0
-        exec_actions = (
-            self._env.action_manager.prev_action
-            if self._task_cfg.control_config.simulate_action_latency
-            else self._raw_actions
-        )
+        exec_actions = self._raw_actions
+        if self._fixed_action_delay or self._randomize_action_delay:
+            exec_actions = np.where(
+                self.action_delayed[:, None], self._env.action_manager.prev_action, self._raw_actions
+            )
         default = self._entity.data.default_joint_pos
         leg_action = exec_actions[:, :12].copy()
         hip_scale = float(self._task_cfg.control_config.hip_action_scale_reduction)

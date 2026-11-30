@@ -76,33 +76,44 @@ def test_go2_stage1_uses_task_raibert_weight():
 
 def test_reward_profiles_are_independent():
     go2 = compose_config("wbc2p", "mujoco", ["reward.base_height.weight=-7"], task="go2")
+    l1w_profile = OmegaConf.load(CONF_ROOT / "task" / "l1w" / "rewards.yaml")
     l1w = compose_config("wbc2p", "mujoco", [], task="l1w")
     assert go2.reward.base_height.weight == -7
-    assert l1w.reward.base_height.weight == -10
+    assert l1w.reward.base_height.weight == l1w_profile.reward.base_height.weight
     assert go2.reward.feet_slip.func != l1w.reward.feet_slip.func
     assert go2.env.imagined_reward_class != l1w.env.imagined_reward_class
     assert "wheel_action_rate" not in go2.reward
     assert "raibert_heuristic" not in l1w.reward
 
 
-def test_go2_attitude_command_relaxes_penalties_in_both_rollouts(runtime):
+@pytest.mark.parametrize("enable_gate", [False, True])
+def test_go2_attitude_penalty_gate_is_opt_in(runtime, enable_gate):
     _, env = runtime
     bridge = TaskBridge(env)
     task = Task(bridge, False, 0.08)
     parameters = env.cfg.reward_parameters
     parameters.only_positive_rewards_ji22_style = False
+    assert not parameters.attitude_penalty_min_ratios
+    if enable_gate:
+        parameters.pitch_penalty_sigma = 0.1
+        parameters.attitude_penalty_min_ratios = {
+            "lin_vel_z": 0.5,
+            "ang_vel_xy": 0.2,
+            "base_height": 0.01,
+            "leg_pose": 0.5,
+        }
     plan = torch.tensor([[0., 0.], [0.3, 0.], [0., -0.3], [0.3, -0.3]], requires_grad=True)
     plan_np = plan.detach().numpy()
-    decay = torch.exp(-(plan.detach() / 0.25).square().sum(-1))
+    sigma = plan.new_tensor([parameters.pitch_penalty_sigma, parameters.roll_penalty_sigma])
+    decay = torch.exp(-(plan.detach() / sigma).square().sum(-1))
     env.step(np.full((4, 18), 0.25, dtype=np.float32))
     state = torch.from_numpy(bridge.state())
     command = torch.from_numpy(bridge.current_command())
     memory = torch.from_numpy(bridge.controller())
     zero_plan = torch.zeros_like(plan)
 
-    for name, minimum in {
-        "lin_vel_z": 0.5, "ang_vel_xy": 0.7, "base_height": 0.3, "leg_pose": 0.15,
-    }.items():
+    for name in ("lin_vel_z", "ang_vel_xy", "base_height", "leg_pose"):
+        minimum = parameters.attitude_penalty_min_ratios.get(name, 1.0)
         expected = minimum + (1 - minimum) * decay
         term = env.reward_manager.get_term_cfg(name)
         bridge.command.set_body_plan(zero_plan.numpy(), zero_plan.numpy())
@@ -116,10 +127,45 @@ def test_go2_attitude_command_relaxes_penalties_in_both_rollouts(runtime):
         baseline, _ = task.rewards(state, state, command, zero_plan, memory, memory)
         attenuated, _ = task.rewards(state, state, command, plan, memory, memory)
         torch.testing.assert_close(attenuated, baseline * expected)
-        gradient, = torch.autograd.grad(attenuated.sum(), plan)
-        torch.testing.assert_close(gradient[0], torch.zeros(2))
-        assert gradient[1, 0] > 0
-        assert gradient[2, 1] < 0
+        if enable_gate:
+            gradient, = torch.autograd.grad(attenuated.sum(), plan)
+            torch.testing.assert_close(gradient[0], torch.zeros(2))
+            assert gradient[1, 0] > 0
+            assert gradient[2, 1] < 0
+
+
+def test_go2_leg_pose_is_quadratic_at_standstill_and_in_motion(runtime):
+    _, env = runtime
+    bridge = TaskBridge(env)
+    task = Task(bridge, False, 0.08)
+    parameters = env.cfg.reward_parameters
+    parameters.only_positive_rewards_ji22_style = False
+    task.scales = {"leg_pose": -1.0}
+    plan = torch.zeros(4, 2)
+    bridge.command.vel_command_b[:, :] = [
+        [0., 0., 0.], [.45, 0., 0.], [0., -.2, 0.], [0., 0., -.45],
+    ]
+    for _ in range(4):
+        env.step(np.full((4, 18), 1.0, dtype=np.float32))
+    bridge.command.set_body_plan(plan.numpy(), plan.numpy())
+    state = torch.from_numpy(bridge.state())
+    command = torch.from_numpy(bridge.current_command())
+    memory = torch.from_numpy(bridge.controller())
+    term = env.reward_manager.get_term_cfg("leg_pose")
+    actual = term.func(env, **term.params)
+    imagined, _ = task.rewards(state, state, command, plan, memory, memory)
+    torch.testing.assert_close(-imagined, torch.from_numpy(actual))
+
+    state[:, bridge.layout.q] = task.defaults
+    hip = bridge.layout.q.start
+    state[:, hip] += 0.17
+    state[2, hip] += 0.23
+    state.requires_grad_()
+    imagined, _ = task.rewards(state, state, command, plan, memory, memory)
+    hip_error = torch.tensor([0.17, 0.17, 0.4, 0.17])
+    torch.testing.assert_close(imagined, -hip_error.square())
+    gradient, = torch.autograd.grad(imagined.sum(), state)
+    torch.testing.assert_close(gradient[:, hip], -2 * hip_error)
 
 
 @pytest.mark.parametrize("robot", ["go2", "l1w"])
@@ -389,6 +435,44 @@ def test_two_stage_transitions_and_planner_only_ee_gradient(runtime, tmp_path):
         second_env.close()
 
 
+@pytest.mark.parametrize("dr_enabled", [False, True])
+def test_l1w_action_delay_is_sampled_at_reset_and_replayed(dr_enabled, tmp_path, monkeypatch):
+    monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
+    cfg = compose_config(
+        "wbc2p", "mujoco",
+        [f"env.domain_rand.enabled={str(dr_enabled).lower()}",
+         "env.domain_rand.randomize_action_delay=true"], task="l1w",
+    )
+    env = _make_env(cfg, 16)
+    try:
+        env.set_autoreset(False)
+        env.reset(seed=915)
+        bridge = TaskBridge(env)
+        task = Task(bridge, False, 0.08)
+        delayed = bridge.action.action_delayed.copy()
+        assert delayed.any() == dr_enabled
+        assert not delayed.all()
+        assert ("ground_friction" in env.cfg.events) == dr_enabled
+        assert ("push_robot" in env.cfg.events) == dr_enabled
+        assert "reset_root_state_uniform" in env.cfg.events
+        assert env.cfg.control_config.stand_action_smoothing == 0.0
+        for value in (0.2, -0.3):
+            action = torch.full((16, 22), value)
+            action[:, -6:] = 0
+            memory = torch.from_numpy(bridge.controller())
+            command = torch.from_numpy(bridge.current_command())
+            target, next_memory = task.control(action, memory, command, torch.zeros(16, 2))
+            scale = env.cfg.control_config.wheel_action_scale
+            expected_wheels = torch.where(memory[:, -2] > 0, memory[:, 12], action[:, 12]) * scale
+            torch.testing.assert_close(target[:, 12], expected_wheels)
+            env.step(action.numpy())
+            torch.testing.assert_close(target, torch.from_numpy(bridge.action._target))
+            torch.testing.assert_close(next_memory, torch.from_numpy(bridge.controller()))
+            np.testing.assert_array_equal(bridge.action.action_delayed, delayed)
+    finally:
+        env.close()
+
+
 def test_l1w_wheel_targets_and_planner_gradient(tmp_path, monkeypatch):
     monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
     cfg = compose_config(
@@ -443,7 +527,9 @@ def test_l1w_wheel_targets_and_planner_gradient(tmp_path, monkeypatch):
         assert "raibert_heuristic" not in env.reward_manager.active_terms
         assert "tracking_contacts_shaped_force" not in env.reward_manager.active_terms
         assert "feet_clearance_cmd_linear" not in task.scales
-        assert task.scales["base_height"] == pytest.approx(-10 * env.step_dt)
+        assert task.scales["base_height"] == pytest.approx(
+            cfg.reward.base_height.weight * env.step_dt
+        )
         assert type(task.robot_rewards) is get_class(cfg.reward_implementation.imagined)
         assert type(env.reward_manager.get_term_cfg("wheel_action_rate").func) is get_class(
             cfg.reward_implementation.mujoco

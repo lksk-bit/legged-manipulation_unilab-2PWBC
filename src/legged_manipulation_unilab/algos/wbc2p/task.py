@@ -113,8 +113,10 @@ class Task(nn.Module):
     def control(self, action, memory, command, raw_plan):
         """Same raw residual, latency, stance filter, and limit as Go2ArmIKAction."""
         control = self.cfg.control_config
-        last_action, _, last_target, last_raw, _, _, valid = memory.split(self.layout.control_widths, -1)
-        executed = last_action if control.simulate_action_latency else action
+        last_action, _, last_target, last_raw, _, _, delay, valid = memory.split(
+            self.layout.control_widths, -1
+        )
+        executed = torch.where(delay > 0, last_action, action)
         leg = self.defaults[:12] + self.leg_scale * executed[..., :12]
         stationary = self.stationary(command).unsqueeze(-1)
         alpha = control.stand_action_smoothing
@@ -137,6 +139,7 @@ class Task(nn.Module):
                 raw,
                 last_raw,
                 raw_plan,
+                delay,
                 torch.ones_like(valid),
             ),
             -1,
@@ -196,8 +199,8 @@ class Task(nn.Module):
         contact_filter = 1 - (1 - contact) * (1 - previous_contact)
         qj, dq, torque = state[..., self.layout.q], state[..., self.layout.dq], state[..., self.layout.torque]
         acceleration = (dq - prev[..., self.layout.dq]) / self.dt
-        action, previous, target, raw, previous_raw, raw_plan, _ = history.split(self.layout.control_widths, -1)
-        _, last_last_action, last_target, _, last_last_raw, last_plan, _ = old.split(
+        action, previous, target, raw, previous_raw, raw_plan, _, _ = history.split(self.layout.control_widths, -1)
+        _, last_last_action, last_target, _, last_last_raw, last_plan, _, _ = old.split(
             self.layout.control_widths, -1
         )
         q_active = qj[..., self.position_joints]
@@ -213,6 +216,7 @@ class Task(nn.Module):
             dz < -0.1, (pitch - 0.4).square(), torch.where(dz > 0.4, (pitch + 0.3).square(), 0.0)
         )
         delta_action = action - previous
+        leg_pose_error = qj[..., :12] - self.defaults[:12]
         terms = {
             "tracking_lin_vel": (
                 -square_sum(cmd[..., :2] - lin[..., :2]) / cfg.tracking_sigma
@@ -222,9 +226,7 @@ class Task(nn.Module):
             "ang_vel_xy": square_sum(ang[..., :2]),
             "roll": up_world[..., 0].square(),
             "base_height": (state[..., 2] - cfg.base_height_target).square(),
-            "leg_pose": (
-                (qj[..., :12] - self.defaults[:12]).square() * qj.new_tensor([1.0, 1.0, 0.1] * 4)
-            ).sum(-1),
+            "leg_pose": (leg_pose_error.square() * qj.new_tensor([1.0, 1.0, 0.1] * 4)).sum(-1),
             "mirrorup": 0.5 * (
                 square_sum(qj[..., :3] - qj[..., self.mirror_rear_right])
                 + square_sum(qj[..., 3:6] - qj[..., self.mirror_rear_left])
@@ -249,7 +251,7 @@ class Task(nn.Module):
             "dof_pos_limits": (
                 (self.lower[self.position_joints] - q_active).relu() + (q_active - self.upper[self.position_joints]).relu()
             ).sum(-1),
-            "stand_still": stationary * (qj[..., :12] - self.defaults[:12]).abs().sum(-1),
+            "stand_still": stationary * leg_pose_error.abs().sum(-1),
             "foot_drag": (0.5 * cfg.target_foot_height - feet[..., 2])
             .relu()
             .square()

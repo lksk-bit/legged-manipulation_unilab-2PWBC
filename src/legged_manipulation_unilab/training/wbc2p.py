@@ -59,6 +59,26 @@ def load_checkpoint(path, device):
         data["format"] = "wbc2p_v1"
     if data.get("format") != "wbc2p_v1":
         raise ValueError(f"{path} is not a 2PWBC checkpoint")
+    # Retired reward settings remain in the configs embedded in older checkpoints.
+    retired_parameters = {
+        "L1WArmManipLoco": (
+            "stand_still_relaxation",
+            "stand_still_low_goal_ratio",
+            "stand_still_low_goal_pitch_min_ratio",
+            "stand_still_low_goal_height",
+            "stand_still_nominal_goal_height",
+            "stand_still_full_pitch",
+        ),
+        "Go2ArmManipLoco": (
+            "leg_pose_center_ratio",
+            "leg_pose_stand_tolerance",
+            "leg_pose_move_tolerance",
+            "leg_pose_full_motion_command",
+        ),
+    }
+    parameters = data["config"]["env"].get("reward_parameters", {})
+    for name in retired_parameters.get(data["config"]["training"]["task_name"], ()):
+        parameters.pop(name, None)
     return data
 
 

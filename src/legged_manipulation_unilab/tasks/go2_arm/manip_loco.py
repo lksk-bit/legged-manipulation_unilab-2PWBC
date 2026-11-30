@@ -321,6 +321,8 @@ class Go2ArmManipLocoCfg(Go2ArmBaseCfg):  # pyright: ignore[reportIncompatibleVa
                 },
             ),
         }
+        if not dr.get("enabled", True):
+            return events
         if dr.get("randomize_body_mass", False):
             events["body_mass"] = EventTermCfg(
                 func=randomize_rigid_body_mass,
