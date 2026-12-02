@@ -69,7 +69,6 @@ class L1WArmManipLocoCfg(Go2ArmManipLocoCfg):
     )
     reward_term_type = L1WArmReward
     imagined_reward_class: str = "legged_manipulation_unilab.tasks.l1_w_arm.rewards.L1WImaginedRewards"
-    stage2_disabled_rewards: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.model_file != _SCENE and self.scene.model_file == _SCENE:

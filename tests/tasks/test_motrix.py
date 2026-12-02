@@ -22,14 +22,14 @@ def test_motrix_live_state_and_sensors(robot, width, context_width, sim, native,
             pytest.skip("MtxWarp requires the pinned GPU runtime and CUDA")
 
     cfg = compose_config("wbc2p", sim, [
-        "stage=stage2", "env.domain_rand.enabled=true", "env.domain_rand.randomize_action_delay=true",
+        "env.domain_rand.enabled=true", "env.domain_rand.randomize_action_delay=true",
         "env.domain_rand.action_delay_probability=1.0",
     ], task=robot)
     env = _make_env(cfg, 3, collector_observations=True, device=device)
     try:
         env.reset(seed=31)
         bridge = TaskBridge(env)
-        task = Task(bridge, True, cfg.bptt.termination_softness).to(device)
+        task = Task(bridge, cfg.bptt.termination_softness).to(device)
         assert env.backend.backend_type == native
         assert bridge.layout.joint_count == width
         assert bridge.action.action_delayed.all()

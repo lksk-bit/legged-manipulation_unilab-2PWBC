@@ -127,15 +127,5 @@ env:
     kd_multiplier_range:
     - 0.9
     - 1.1
-  arm_stage:
-    # Stage selection in wbc2p.yaml overrides these flags.
-    freeze_arm_joints: false
-    disable_ee_goal_trajectory: false
-    fixed_ee_goal_cart:
-    - 0.15
-    - 0.0
-    - 0.25
   wbc_switch:
-    start_steps: 0
     use_unified_observation: true
-    duration_steps: 0

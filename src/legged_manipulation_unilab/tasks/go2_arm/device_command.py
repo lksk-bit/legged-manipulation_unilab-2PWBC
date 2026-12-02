@@ -235,8 +235,6 @@ class DeviceCommand(Go2ArmManipLocoCommand):
         if cfg.zero_command_prob:
             moving &= self._rng.random(n) >= cfg.zero_command_prob
         _masked_write(self.vel_command_b, mask, command * moving[:, None])
-        if self._task_cfg.arm_stage.freeze_arm_joints:
-            _masked_write(self.pitch_roll, mask, self._rng.random((n, 2)) * 0.8 - 0.4)
 
     def _resample_command(self, mask):
         if not self._hold_velocity_command:
@@ -260,7 +258,7 @@ class DeviceCommand(Go2ArmManipLocoCommand):
             if cfg.asset.wheel_joint_names:
                 self.phase.masked_fill_(~self._gait_is_active(self.vel_command_b), 0)
             self.feet_phase.copy_((self.phase[:, None] + self._diagonal_feet).remainder(1))
-        if not self._hold_ee_command and not cfg.arm_stage.disable_ee_goal_trajectory:
+        if not self._hold_ee_command:
             self._arm_goal_timer.add_(1)
             self._start_trajectory(self._arm_goal_timer >= self._traj_total_steps, self._ee_goal_sphere)
             fraction = (self._arm_goal_timer / self._traj_steps).clamp(0, 1)[:, None]
@@ -320,12 +318,11 @@ class DeviceCommand(Go2ArmManipLocoCommand):
         mask = self._pending_ee_reset
         position, _ = self.ee_yaw_pose()
         initial = cartesian_to_spherical(position)
-        stage = self._task_cfg.arm_stage
-        if self._hold_ee_command or stage.disable_ee_goal_trajectory:
+        if self._hold_ee_command:
             _masked_write(self._ee_start_sphere, mask, initial)
             _masked_write(self._ee_goal_sphere, mask, initial)
             self._traj_steps.masked_fill_(mask, 1)
-            self._traj_total_steps.masked_fill_(mask, self._held_steps if self._hold_ee_command else 1)
+            self._traj_total_steps.masked_fill_(mask, self._held_steps)
             self._arm_goal_timer.masked_fill_(mask, 0)
             self._set_orientation(mask, held=self._hold_ee_command)
         else:
@@ -336,17 +333,11 @@ class DeviceCommand(Go2ArmManipLocoCommand):
         self.post_compute()
 
     def post_compute(self):
-        stage = self._task_cfg.arm_stage
         root, quat = self._sensor(self._robot_data.root.names[:2])
-        tcp = self._sensor(self._tcp_view.names) if stage.freeze_arm_joints and stage.disable_ee_goal_trajectory else ()
-        self._publish_step(root, quat, *tcp)
+        self._publish_step(root, quat)
 
-    def _publish_goals(self, root, quat, *tcp):
+    def _publish_goals(self, root, quat):
         yaw = yaw_quat(heading(quat))
-        if tcp:
-            position, _ = self._ee_yaw_pose_from_body(root, quat, *tcp)
-            self.curr_ee_goal_cart.copy_(position)
-            self.curr_ee_goal_sphere.copy_(cartesian_to_spherical(position))
         world = rotate(yaw, self.curr_ee_goal_cart)
         world[:, :2].add_(root[:, :2])
         self.curr_ee_goal_world.copy_(world + self._world_ref)

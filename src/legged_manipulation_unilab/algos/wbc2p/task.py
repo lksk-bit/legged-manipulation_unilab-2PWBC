@@ -23,26 +23,11 @@ from .geometry import (
     yaw_quat,
 )
 
-HYBRID = frozenset(
-    {
-        "arm_manip_commands_tracking_combine",
-        "hip_action_l2",
-        "orientation_heuristic",
-        "arm_collision",
-        "arm_control_smoothness_1",
-        "arm_control_limits",
-        "arm_energy",
-        "arm_dof_vel",
-        "arm_dof_acc",
-        "arm_action_rate",
-        "arm_action_smoothness_1",
-    }
-)
 VELOCITY_TRACKING = frozenset({"tracking_lin_vel", "tracking_ang_vel"})
 
 
 class Task(nn.Module):
-    def __init__(self, bridge, stage2, termination_softness):
+    def __init__(self, bridge, termination_softness):
         super().__init__()
         env, robot = bridge.env, bridge.robot
         self.cfg = env.cfg
@@ -55,7 +40,6 @@ class Task(nn.Module):
             else (slice(9, 12), slice(6, 9))
         )
         self.dt = float(env.step_dt)
-        self.stage2 = stage2
         self.softness = termination_softness
         self.reference_height = bridge.command.reference_height
         model = mujoco.MjModel.from_xml_path(str(env.cfg.scene.model_file))
@@ -85,8 +69,7 @@ class Task(nn.Module):
         self.register_buffer("ee_lpy_range", self.defaults.new_tensor(rewards.manip_lpy_range))
         self.register_buffer("ee_rpy_range", self.defaults.new_tensor(rewards.manip_rpy_range))
         active_positions = list(range(12))
-        if self.stage2:
-            active_positions += list(range(self.wheels.stop, self.layout.joint_count))
+        active_positions += list(range(self.wheels.stop, self.layout.joint_count))
         self.register_buffer("position_joints", torch.tensor(active_positions, dtype=torch.long))
         self.robot_rewards = get_class(self.cfg.imagined_reward_class)(self.cfg, self.layout)
         self.register_buffer(
@@ -103,17 +86,6 @@ class Task(nn.Module):
         self.scales = {}
         for name, term_config in zip(manager.active_terms, manager._term_cfgs, strict=True):
             weight = float(term_config.weight)
-            if not stage2 and name in HYBRID or stage2 and name in self.cfg.stage2_disabled_rewards:
-                continue
-            if name == "orientation_control" and not stage2:
-                weight *= 0.5
-            if name in VELOCITY_TRACKING and stage2:
-                switch = self.cfg.wbc_switch
-                weight *= (
-                    switch.hybrid_tracking_lin_vel_ratio
-                    if name == "tracking_lin_vel"
-                    else switch.hybrid_tracking_ang_vel_ratio
-                )
             if weight:
                 self.scales[name] = weight * self.dt
 
@@ -127,7 +99,7 @@ class Task(nn.Module):
         stationary = self.stationary(command).unsqueeze(-1)
         raw = raw_joint_targets(
             executed, self.defaults, self.leg_scale, control.wheel_action_scale,
-            control.arm_action_scale if self.stage2 else 0.0,
+            control.arm_action_scale,
             last_target, stationary & (valid > 0), control.stand_action_smoothing,
         )
         target = torch.clamp(raw, self.control_bounds[:, 0], self.control_bounds[:, 1])
@@ -299,9 +271,5 @@ class Task(nn.Module):
             return vals.sum(-1)
 
         leg = channel(self.scales)
-        arm = (
-            channel([k for k in self.scales if k not in VELOCITY_TRACKING and k != "wheel_roll"])
-            if self.stage2
-            else torch.zeros_like(leg)
-        )
+        arm = channel([k for k in self.scales if k not in VELOCITY_TRACKING and k != "wheel_roll"])
         return leg, arm

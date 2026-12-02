@@ -57,16 +57,10 @@ def compose_config(
     if any(_override_key(item) in reserved for item in overrides):
         raise ValueError("Use CLI flags to select the task, simulator and train/eval mode")
 
-    OmegaConf.register_new_resolver("wm_stage1", lambda stage: stage == "stage1", replace=True)
     with initialize_config_dir(config_dir=str(CONF_ROOT), version_base="1.3"):
         cfg = compose(config_name="config", overrides=[f"task={owner}/{sim}", *overrides])
     if cfg.training.task_name != _TASK_NAMES[owner] or cfg.training.sim_backend != sim:
         raise ValueError("Overrides must preserve task and simulator identity")
-    if cfg.stage == "stage2":
-        for name in cfg.env.stage2_disabled_rewards:
-            term = cfg.reward.get(name)
-            if term is not None:
-                term.weight = 0.0
     return cfg
 
 

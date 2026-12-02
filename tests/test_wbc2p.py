@@ -61,17 +61,17 @@ def runtime(tmp_path, monkeypatch):
         env.close()
 
 
-def test_go2_stage1_uses_task_raibert_weight():
+def test_go2_uses_task_raibert_weight():
     profile = OmegaConf.load(CONF_ROOT / "task" / "go2" / "rewards.yaml")
-    stage1 = compose_config("wbc2p", "mujoco", ["stage=stage1"], task="go2")
-    stage2 = compose_config(
+    default = compose_config("wbc2p", "mujoco", [], task="go2")
+    custom = compose_config(
         "wbc2p",
         "mujoco",
-        ["stage=stage2", "reward.raibert_heuristic.weight=-10.0"],
+        ["reward.raibert_heuristic.weight=-10.0"],
         task="go2",
     )
-    assert stage1.reward.raibert_heuristic.weight == profile.reward.raibert_heuristic.weight
-    assert stage2.reward.raibert_heuristic.weight == 0.0
+    assert default.reward.raibert_heuristic.weight == profile.reward.raibert_heuristic.weight
+    assert custom.reward.raibert_heuristic.weight == -10.0
 
 
 def test_reward_profiles_are_independent():
@@ -90,7 +90,7 @@ def test_reward_profiles_are_independent():
 def test_go2_attitude_penalty_gate_is_opt_in(runtime, enable_gate):
     _, env = runtime
     bridge = TaskBridge(env)
-    task = Task(bridge, False, 0.08)
+    task = Task(bridge, 0.08)
     parameters = env.cfg.reward_parameters
     parameters.only_positive_rewards_ji22_style = False
     assert not parameters.attitude_penalty_min_ratios
@@ -137,7 +137,7 @@ def test_go2_attitude_penalty_gate_is_opt_in(runtime, enable_gate):
 def test_go2_leg_pose_is_quadratic_at_standstill_and_in_motion(runtime):
     _, env = runtime
     bridge = TaskBridge(env)
-    task = Task(bridge, False, 0.08)
+    task = Task(bridge, 0.08)
     parameters = env.cfg.reward_parameters
     parameters.only_positive_rewards_ji22_style = False
     task.scales = {"leg_pose": -1.0}
@@ -169,10 +169,9 @@ def test_go2_leg_pose_is_quadratic_at_standstill_and_in_motion(runtime):
 
 
 @pytest.mark.parametrize("robot", ["go2", "l1w"])
-@pytest.mark.parametrize("stage", ["stage1", "stage2"])
-def test_initial_ee_goal_uses_refreshed_reset_pose(robot, stage, tmp_path, monkeypatch):
+def test_initial_ee_goal_uses_refreshed_reset_pose(robot, tmp_path, monkeypatch):
     monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
-    cfg = compose_config("wbc2p", "mujoco", [f"stage={stage}"], task=robot)
+    cfg = compose_config("wbc2p", "mujoco", [], task=robot)
     env = _make_env(cfg, 2, collector_observations=True)
     try:
         command = env.command_manager.get_term("task")
@@ -184,10 +183,6 @@ def test_initial_ee_goal_uses_refreshed_reset_pose(robot, stage, tmp_path, monke
             assert not command._pending_ee_reset.any()
             for _ in range(3):
                 env.step(np.zeros((2, len(env.scene["robot"].joint_names)), dtype=np.float32))
-                if stage == "stage1":
-                    np.testing.assert_allclose(
-                        command.curr_ee_goal_cart, command.ee_yaw_pose()[0], atol=1e-5
-                    )
         bridge = TaskBridge(env)
         schedule = bridge.command_schedule(
             bridge.command_state(), 3, np.random.default_rng(202)
@@ -205,7 +200,7 @@ def test_mirrorup_matches_reference_and_preserves_gradients(robot, tmp_path, mon
     try:
         env.reset(seed=915)
         bridge = TaskBridge(env)
-        task = Task(bridge, False, 0.08)
+        task = Task(bridge, 0.08)
         # Isolate this term from the positive-reward shaping and other terms.
         task.cfg.reward_parameters.only_positive_rewards_ji22_style = False
         task.scales = {"mirrorup": -0.05 * env.step_dt}
@@ -261,7 +256,7 @@ def test_mirrorup_matches_reference_and_preserves_gradients(robot, tmp_path, mon
 def test_fk_yaw_frame_matches_mujoco_and_retains_tilt(runtime):
     cfg, env = runtime
     bridge = TaskBridge(env)
-    task = Task(bridge, False, 0.08).double()
+    task = Task(bridge, 0.08).double()
     assert type(task.robot_rewards) is get_class(cfg.reward_implementation.imagined)
     assert type(env.reward_manager.get_term_cfg("feet_slip").func) is get_class(
         cfg.reward_implementation.mujoco
@@ -316,17 +311,16 @@ def test_fk_yaw_frame_matches_mujoco_and_retains_tilt(runtime):
     np.testing.assert_allclose(real, imagined.detach().numpy(), atol=2e-6)
 
 
-def test_two_stage_transitions_and_planner_only_ee_gradient(runtime, tmp_path):
+def test_resume_and_planner_only_ee_gradient(runtime, tmp_path):
     cfg, env = runtime
     torch.manual_seed(13)
     bridge = TaskBridge(env)
-    task = Task(bridge, False, 0.08)
+    task = Task(bridge, 0.08)
     first = Learner(task, bridge, cfg, "cpu")
     command = torch.from_numpy(bridge.current_command())
     state = torch.from_numpy(bridge.state())
     controller = torch.from_numpy(bridge.controller())
     ctx = torch.from_numpy(bridge.context())
-    assert command[:, 3:5].abs().sum() > 0
     with torch.no_grad():
         action, plan, raw, frames = first.policy(
             state[:, Q],
@@ -336,8 +330,8 @@ def test_two_stage_transitions_and_planner_only_ee_gradient(runtime, tmp_path):
             command,
             first.policy.zeros(4),
         )
-        torch.testing.assert_close(frames[0][:, -1, 42:44], command[:, 3:5])
-        assert not action[:, 12:].any()
+        torch.testing.assert_close(frames[0][:, -1, 42:44], plan)
+        assert action[:, 12:].any()
         expected_target, _ = task.control(action, controller, command, raw)
         bridge.command.set_body_plan(plan.numpy(), raw.numpy())
         env.step(action.numpy())
@@ -353,17 +347,16 @@ def test_two_stage_transitions_and_planner_only_ee_gradient(runtime, tmp_path):
     save_checkpoint(tmp_path, 0, first, cfg)
     checkpoint = load_checkpoint(tmp_path / "model_0.pt", "cpu")
 
-    cfg.stage = "stage2"
     second_env = _make_env(cfg, 4, collector_observations=True)
     try:
         second_env.set_autoreset(False)
         second_env.reset(seed=916)
         assert second_env.observation_manager.active_terms == {"actor": ["last_action"]}
         bridge = TaskBridge(second_env)
-        task = Task(bridge, True, 0.08)
+        task = Task(bridge, 0.08)
         second = Learner(task, bridge, cfg, "cpu")
         assert resume(second, checkpoint, cfg) == 1
-        for name in ("world_model", "leg_actor", "leg_critic"):
+        for name in first.modules:
             for p1, p2 in zip(
                 first.modules[name].parameters(), second.modules[name].parameters(), strict=True
             ):
@@ -454,7 +447,7 @@ def test_l1w_action_delay_is_sampled_at_reset_and_replayed(dr_enabled, tmp_path,
         env.set_autoreset(False)
         env.reset(seed=915)
         bridge = TaskBridge(env)
-        task = Task(bridge, False, 0.08)
+        task = Task(bridge, 0.08)
         delayed = bridge.action.action_delayed.copy()
         assert delayed.any() == dr_enabled
         assert not delayed.all()
@@ -484,7 +477,7 @@ def test_l1w_wheel_targets_and_planner_gradient(tmp_path, monkeypatch):
     cfg = compose_config(
         "wbc2p",
         "mujoco",
-        ["stage=stage2", "world_model.hidden_dims=[32,32]", "policy.hidden_dims=[24,24]"],
+        ["world_model.hidden_dims=[32,32]", "policy.hidden_dims=[24,24]"],
         task="l1_w_arm_manip_loco",
     )
     env = _make_env(cfg, 4, collector_observations=True)
@@ -493,7 +486,7 @@ def test_l1w_wheel_targets_and_planner_gradient(tmp_path, monkeypatch):
         env.reset(seed=916)
         bridge = TaskBridge(env)
         layout = bridge.layout
-        task = Task(bridge, True, 0.08)
+        task = Task(bridge, 0.08)
         learner = Learner(task, bridge, cfg, "cpu")
         state = torch.from_numpy(bridge.state())
         context = torch.from_numpy(bridge.context())
@@ -616,7 +609,7 @@ def test_l1w_rolling_reward_support_order_and_gradients(tmp_path, monkeypatch):
     try:
         env.reset(seed=202)
         bridge = TaskBridge(env)
-        task = Task(bridge, False, 0.08)
+        task = Task(bridge, 0.08)
         c = bridge.command
         c.vel_command_b[:] = [[0.5, 0, 0], [0, 0.25, 0], [0, 0, 0.5], [0, 0, 0]]
         c.phase[:] = 0.2

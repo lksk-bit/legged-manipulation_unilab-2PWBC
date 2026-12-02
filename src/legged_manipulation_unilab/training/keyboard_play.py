@@ -329,10 +329,9 @@ def run_keyboard_viewer(session: Any, cfg: DictConfig, *, keyboard: bool = True)
         disable_play_terminations(env)
     commander = _commander_from_env(env, cfg)
     ee_commander = None
-    if keyboard and not env.cfg.arm_stage.freeze_arm_joints:
+    if keyboard:
         command.enable_ee_hold()
         ee_commander = _ee_commander_from_env(command, cfg)
-    if keyboard:
         apply_keyboard_velocity(command, commander)
     if ee_commander is not None:
         apply_keyboard_ee(command, ee_commander)
@@ -366,8 +365,6 @@ def run_keyboard_viewer(session: Any, cfg: DictConfig, *, keyboard: bool = True)
             print("  H / K        : EE +y / -y")
             print("  Y / O        : EE +z / -z")
             print("  L            : EE home (MJCF initial pose)")
-        else:
-            print("  Arm keys     : disabled for this checkpoint")
     print("  Backspace    : reset episode (zeros velocity, homes EE)")
     print("  Space        : pause / resume")
     print("  Timeout / fallen terminations are disabled; only Backspace resets.")

@@ -128,18 +128,5 @@ env:
     kd_multiplier_range:
     - 0.9
     - 1.1
-  arm_stage:
-    # Full cooperative (stage-2) policy. Stage-1 locomotion pretraining is
-    # selected with the command-line overrides in migration/README.md.
-    freeze_arm_joints: false
-    disable_ee_goal_trajectory: false
-    fixed_ee_goal_cart:
-    - 0.15
-    - 0.0
-    - 0.25
   wbc_switch:
-    start_steps: 0
     use_unified_observation: true
-    # unified_train.py sets pretrained_to_hybrid_end equal to start: the
-    # reference switches rewards and cross-head beta in one update.
-    duration_steps: 0

@@ -301,8 +301,6 @@ class Go2ArmIKAction(ActionTerm):
         self._last_last_unclipped_target[:] = self._previous_unclipped_target
         self._previous_unclipped_target[:] = self._unclipped_target
         self._raw_actions[:] = actions
-        if self._task_cfg.arm_stage.freeze_arm_joints:
-            self._raw_actions[:, self._arm_start:] = 0.0
         exec_actions = self._raw_actions
         if self._fixed_action_delay or self._randomize_action_delay:
             exec_actions = np.where(
@@ -328,39 +326,36 @@ class Go2ArmIKAction(ActionTerm):
                     alpha * self._previous_target[blend, :12]
                     + (1.0 - alpha) * leg_target[blend]
                 )
-        if self._task_cfg.arm_stage.freeze_arm_joints:
-            arm_target = np.broadcast_to(default[:, self._arm_start:], (self.num_envs, 6)).copy()
+        mode = str(self._task_cfg.control_config.arm_action_mode).lower()
+        if mode == "raw":
+            # RoboDuet-compatible path: the six policy outputs directly
+            # control six arm position residuals around the XML home pose.
+            arm_target = (
+                default[:, self._arm_start:]
+                + exec_actions[:, self._arm_start:]
+                * self._task_cfg.control_config.arm_action_scale
+            )
+        elif mode == "ik":
+            command = _command(self._env)
+            ee_pos = np.asarray(self._ee_pos_view.read(), dtype=np.float32)
+            ee_quat = self._ee_quat_view.read()
+            arm_pos = self._env.robot_state.joint_pos[:, self._joint_ids[self._arm_rows]]
+            dq = self._compute_arm_ik_delta(
+                command.curr_ee_goal_cart,
+                ee_pos,
+                command.ee_goal_orn_quat,
+                ee_quat,
+            )
+            arm_target = (
+                arm_pos
+                + exec_actions[:, self._arm_start:] * self._task_cfg.control_config.arm_action_scale
+                + self._task_cfg.ik.gain * dq
+            )
         else:
-            mode = str(self._task_cfg.control_config.arm_action_mode).lower()
-            if mode == "raw":
-                # RoboDuet-compatible path: the six policy outputs directly
-                # control six arm position residuals around the XML home pose.
-                arm_target = (
-                    default[:, self._arm_start:]
-                    + exec_actions[:, self._arm_start:]
-                    * self._task_cfg.control_config.arm_action_scale
-                )
-            elif mode == "ik":
-                command = _command(self._env)
-                ee_pos = np.asarray(self._ee_pos_view.read(), dtype=np.float32)
-                ee_quat = self._ee_quat_view.read()
-                arm_pos = self._env.robot_state.joint_pos[:, self._joint_ids[self._arm_rows]]
-                dq = self._compute_arm_ik_delta(
-                    command.curr_ee_goal_cart,
-                    ee_pos,
-                    command.ee_goal_orn_quat,
-                    ee_quat,
-                )
-                arm_target = (
-                    arm_pos
-                    + exec_actions[:, self._arm_start:] * self._task_cfg.control_config.arm_action_scale
-                    + self._task_cfg.ik.gain * dq
-                )
-            else:
-                raise ValueError(
-                    "control_config.arm_action_mode must be 'raw' or 'ik', "
-                    f"got {self._task_cfg.control_config.arm_action_mode!r}"
-                )
+            raise ValueError(
+                "control_config.arm_action_mode must be 'raw' or 'ik', "
+                f"got {self._task_cfg.control_config.arm_action_mode!r}"
+            )
         self._target[:, :12] = leg_target
         self._target[:, 12:self._arm_start] = (
             exec_actions[:, 12:self._arm_start] * self._task_cfg.control_config.wheel_action_scale
@@ -378,14 +373,11 @@ class Go2ArmIKAction(ActionTerm):
 
     def _process_device_actions(self, actions: torch.Tensor) -> None:
         control = self._task_cfg.control_config
-        frozen = self._task_cfg.arm_stage.freeze_arm_joints
         self._last_last_target.copy_(self._previous_target)
         self._previous_target.copy_(self._target)
         self._last_last_unclipped_target.copy_(self._previous_unclipped_target)
         self._previous_unclipped_target.copy_(self._unclipped_target)
         self._raw_actions.copy_(actions)
-        if frozen:
-            self._raw_actions[:, self._arm_start:].zero_()
         executed = torch.where(
             self.action_delayed[:, None], self._env.action_manager.prev_action, self._raw_actions
         )
@@ -393,7 +385,7 @@ class Go2ArmIKAction(ActionTerm):
         blend = (command.abs() <= self._thresholds).all(-1) & self._has_previous_leg_target
         raw = raw_joint_targets(
             executed, self._default, self._leg_scale, control.wheel_action_scale,
-            0.0 if frozen else control.arm_action_scale,
+            control.arm_action_scale,
             self._previous_target, blend[:, None], self._stand_action_smoothing,
         )
         self._unclipped_target.copy_(raw)
@@ -651,8 +643,6 @@ class Go2ArmManipLocoCommand(CommandTerm):
             return
         if not self._hold_velocity_command:
             self._sample_velocity(env_ids)
-            if self.yaw_frame and self._task_cfg.arm_stage.freeze_arm_joints:
-                self.pitch_roll[env_ids] = self._sample_uniform(-0.4, 0.4, (len(env_ids), 2))
         if self._resetting:
             self._reset_ee_goals(env_ids)
         self._write_feet_phase(env_ids)
@@ -776,12 +766,6 @@ class Go2ArmManipLocoCommand(CommandTerm):
             if reset_ids.size:
                 self._reset_ee_goals(reset_ids)
                 self._pending_ee_reset[reset_ids] = False
-            stage = self._task_cfg.arm_stage
-            if stage.freeze_arm_joints and stage.disable_ee_goal_trajectory:
-                # Stage 1 has no EE tracking task. Show the fixed arm's actual TCP.
-                position, _ = self.ee_yaw_pose()
-                self.curr_ee_goal_cart[:] = position
-                self.curr_ee_goal_sphere[:] = _cart2sphere(position)
             yaw = self._robot_data.heading_w
             x, y, z = self.curr_ee_goal_cart.T
             self.curr_ee_goal_world[:, 0] = self._robot_data.root_link_pos_w[:, 0] + np.cos(yaw) * x - np.sin(yaw) * y
@@ -907,7 +891,6 @@ class Go2ArmManipLocoCommand(CommandTerm):
 
     def _reset_ee_goals(self, env_ids: np.ndarray) -> None:
         cfg = self._task_cfg
-        stage = cfg.arm_stage
         if self.yaw_frame:
             self._pending_ee_reset[env_ids] = True
             position, _ = self.ee_yaw_pose()
@@ -929,19 +912,6 @@ class Go2ArmManipLocoCommand(CommandTerm):
             self._arm_goal_timer[env_ids] = 0
             self._write_default_orientation(env_ids)
             return
-        if stage.disable_ee_goal_trajectory:
-            fixed = np.asarray(stage.fixed_ee_goal_cart, dtype=np.float32)[None, :]
-            if self.yaw_frame:
-                fixed = _cart2sphere(initial)
-            self._ee_start_sphere[env_ids] = fixed
-            self._ee_goal_sphere[env_ids] = fixed
-            self._traj_steps[env_ids] = 1
-            self._traj_total_steps[env_ids] = 1
-            self._arm_goal_timer[env_ids] = 0
-            self.curr_ee_goal_sphere[env_ids] = fixed
-            self.curr_ee_goal_cart[env_ids] = _sphere2cart(fixed)
-            self._sample_goal_orientation(env_ids, is_init=True)
-            return
         init_sphere = _cart2sphere(initial)
         self._ee_start_sphere[env_ids] = init_sphere
         self._sample_goal_spheres(env_ids, np.broadcast_to(init_sphere, (len(env_ids), 3)).copy())
@@ -954,37 +924,25 @@ class Go2ArmManipLocoCommand(CommandTerm):
         self._sample_goal_orientation(env_ids, is_init=True)
 
     def _update_ee_trajectory(self) -> None:
-        cfg = self._task_cfg
-        stage = cfg.arm_stage
         if self._hold_ee_command:
             return
-        if stage.disable_ee_goal_trajectory:
-            if self.yaw_frame:
-                # Replay command schedules use the saved start, with no simulator reads.
-                self.curr_ee_goal_sphere[:] = self._ee_start_sphere
-                self.curr_ee_goal_cart[:] = _sphere2cart(self._ee_start_sphere)
-                return
-            fixed = np.asarray(stage.fixed_ee_goal_cart, dtype=np.float32)[None, :]
-            self.curr_ee_goal_cart[:] = fixed
-            self.curr_ee_goal_sphere[:] = _cart2sphere(fixed)
-        else:
-            self._arm_goal_timer += 1
-            expired = np.flatnonzero(self._arm_goal_timer >= self._traj_total_steps).astype(
-                np.int32
-            )
-            if expired.size:
-                self._ee_start_sphere[expired] = self._ee_goal_sphere[expired]
-                self._sample_goal_spheres(expired, self._ee_start_sphere[expired])
-                self._sample_goal_orientation(expired, is_init=False)
-                self._sample_timing(expired)
-                self._arm_goal_timer[expired] = 0
-            fraction = np.clip(self._arm_goal_timer / self._traj_steps, 0.0, 1.0).astype(
-                np.float32
-            )[:, None]
-            self.curr_ee_goal_sphere[:] = (
-                self._ee_start_sphere + (self._ee_goal_sphere - self._ee_start_sphere) * fraction
-            )
-            self.curr_ee_goal_cart[:] = _sphere2cart(self.curr_ee_goal_sphere)
+        self._arm_goal_timer += 1
+        expired = np.flatnonzero(self._arm_goal_timer >= self._traj_total_steps).astype(
+            np.int32
+        )
+        if expired.size:
+            self._ee_start_sphere[expired] = self._ee_goal_sphere[expired]
+            self._sample_goal_spheres(expired, self._ee_start_sphere[expired])
+            self._sample_goal_orientation(expired, is_init=False)
+            self._sample_timing(expired)
+            self._arm_goal_timer[expired] = 0
+        fraction = np.clip(self._arm_goal_timer / self._traj_steps, 0.0, 1.0).astype(
+            np.float32
+        )[:, None]
+        self.curr_ee_goal_sphere[:] = (
+            self._ee_start_sphere + (self._ee_goal_sphere - self._ee_start_sphere) * fraction
+        )
+        self.curr_ee_goal_cart[:] = _sphere2cart(self.curr_ee_goal_sphere)
 
 
 class Go2ArmObservation(ManagerTermBase):
@@ -1066,8 +1024,6 @@ class Go2ArmObservation(ManagerTermBase):
             ],
             axis=1,
         )
-        if self._task_cfg.arm_stage.freeze_arm_joints:
-            arm_goal = np.zeros_like(arm_goal)
         roll = np.arctan2(gravity[:, 1:2], gravity[:, 2:3])
         pitch = np.arctan2(
             -gravity[:, 0:1], np.linalg.norm(gravity[:, 1:3], axis=1, keepdims=True)
@@ -1304,13 +1260,8 @@ class ManipLocoReward(ManagerTermBase):
                 half_range = 0.5 * (limits[:, 1] - limits[:, 0]) * cfg.soft_dof_pos_limit
                 lower = midpoint - half_range
                 upper = midpoint + half_range
-                # The Airbot home pose differs from RoboDuet's arm URDF: its
-                # joint3=0 falls just outside a 90% soft range. A frozen arm
-                # cannot remove that penalty, so train Stage-1 on leg limits
-                # and retain the home pose inside Stage-2's soft interval.
-                active_dofs = np.arange(12)
-                if not self._task_cfg.arm_stage.freeze_arm_joints:
-                    active_dofs = np.r_[active_dofs, joint_pos.shape[1]-6:joint_pos.shape[1]]
+                # Include the authored arm home pose in the soft joint interval.
+                active_dofs = np.r_[0:12, joint_pos.shape[1]-6:joint_pos.shape[1]]
                 lower = np.minimum(lower[active_dofs], defaults[:, active_dofs])
                 upper = np.maximum(upper[active_dofs], defaults[:, active_dofs])
                 active_pos = joint_pos[:, active_dofs]
@@ -1441,7 +1392,7 @@ class ManipLocoReward(ManagerTermBase):
             # body pitch/roll planner outputs), not the six raw arm joint
             # actions.  Go2ArmManipLoco has no plan-action channel; applying
             # that penalty to joint actions is a semantic mismatch and makes
-            # a Stage-2 arm head receive a spurious large reward gradient.
+            # the arm actor receive a spurious large reward gradient.
             value = np.zeros(env.num_envs, dtype=np.float32)
         elif name == "stand_still":
             still = (~command._command_is_moving(cmd)).astype(np.float32)
@@ -1729,12 +1680,8 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
         state = super().step(actions)
         manager = self.reward_manager
         switch = self._cfg.wbc_switch
-        duration = max(1, int(switch.duration_steps))
-        progress = (self.common_step_counter - switch.start_steps) / duration
-        frozen = bool(self._cfg.arm_stage.freeze_arm_joints)
-        mix = 0.0 if frozen else min(max(progress, 0.0), 1.0)
-        scales, arm_mask = self._channel_weights(mix, frozen)
-        weighted = manager.step_rewards * (scales * self.step_dt)
+        arm_mask = self._arm_reward_mask()
+        weighted = manager.step_rewards * self.step_dt
         leg_pos = weighted.clamp_min(0).sum(-1)
         leg_neg = weighted.clamp_max(0).sum(-1)
         arm_values = weighted * arm_mask
@@ -1748,8 +1695,6 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
             arm_penalty = (arm_values.clamp_max(0).sum(-1) / sigma).clamp(-80.0, 0.0).exp()
             arm = arm_values.clamp_min(0).sum(-1) * arm_penalty
             metrics["wbc2p/leg_penalty_factor"] = penalty.mean()
-        if frozen and switch.world_model_control:
-            arm.zero_()
 
         actions = self.action_manager.action.abs()
         action_term = self.action_manager.get_term("joint_pos")
@@ -1773,42 +1718,18 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
         state.info["log"].update(zip(metric_names, values, strict=True))
         channels = torch.stack((leg, arm), dim=-1)
         state.info["wbc2p_reward"] = channels if self.device.type == "cuda" else channels.numpy()
-        state.info["wbc2p_arm_enabled"] = np.asarray(not frozen, dtype=np.bool_)
-        state.info["wbc2p_hybrid_beta"] = np.asarray(0.5 * mix, dtype=np.float32)
         if switch.use_unified_observation:
             state = state.replace(reward=leg)
         return state
 
-    def _channel_weights(self, mix, frozen):
-        # Arm rewards exclude velocity tracking. Hybrid-only terms enter both
-        # channels through the stage mix, after the term-specific scaling.
-        key = (mix, frozen, self.reward_manager.step_reward_names)
-        cached = getattr(self, "_channel_weight_cache", None)
-        if cached is not None and cached[0] == key:
-            return cached[1:]
-        hybrid = {
-            "arm_manip_commands_tracking_combine", "hip_action_l2", "orientation_heuristic",
-            "arm_collision", "arm_control_smoothness_1", "arm_control_limits", "arm_energy",
-            "arm_dof_vel", "arm_dof_acc", "arm_action_rate", "arm_action_smoothness_1",
-        }
-        excluded = {"tracking_lin_vel", "tracking_ang_vel", "wheel_roll"}
-        switch = self._cfg.wbc_switch
-        scales = []
-        for name in key[2]:
-            scale = 1.0
-            if name == "tracking_lin_vel" and not frozen:
-                scale = 1.0 + mix * (switch.hybrid_tracking_lin_vel_ratio - 1.0)
-            elif name == "tracking_ang_vel" and not frozen:
-                scale = 1.0 + mix * (switch.hybrid_tracking_ang_vel_ratio - 1.0)
-            elif not frozen and switch.world_model_control and name in self._cfg.stage2_disabled_rewards:
-                scale = 1.0 - mix
-            elif name == "orientation_control":
-                scale = 0.5 + 0.5 * mix
-            scales.append(scale * mix if name in hybrid else scale)
-        weights = torch.tensor(scales, dtype=torch.float32, device=self.device)
-        arm_mask = torch.tensor([name not in excluded for name in key[2]], device=self.device)
-        self._channel_weight_cache = (key, weights, arm_mask)
-        return weights, arm_mask
+    def _arm_reward_mask(self):
+        names = tuple(self.reward_manager.step_reward_names)
+        cached = getattr(self, "_arm_mask_cache", None)
+        if cached is None or cached[0] != names:
+            excluded = {"tracking_lin_vel", "tracking_ang_vel", "wheel_roll"}
+            mask = torch.tensor([name not in excluded for name in names], device=self.device)
+            self._arm_mask_cache = (names, mask)
+        return self._arm_mask_cache[1]
 
     def export_world_model_state(self) -> np.ndarray:
         """Export root pose/world twist and joint state in actuator order."""

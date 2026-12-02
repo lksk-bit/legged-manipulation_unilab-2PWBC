@@ -13,9 +13,8 @@ from rich.text import Text
 
 
 class TrainingPanel:
-    def __init__(self, stage, device, num_envs, iterations, enabled=True, *, sim="mujoco"):
+    def __init__(self, device, num_envs, iterations, enabled=True, *, sim="mujoco"):
         self.console = Console()
-        self.stage = stage
         self.device = device
         self.sim = {"mujoco": "MuJoCo", "mjwarp": "MJWarp", "motrix": "MotrixSim", "mtxwarp": "MtxWarp"}[sim]
         self.num_envs = num_envs
@@ -27,7 +26,7 @@ class TrainingPanel:
             console=self.console,
             expand=True,
         )
-        self.task = self.progress.add_task(stage, total=iterations, start=False)
+        self.task = self.progress.add_task("Training", total=iterations, start=False)
         self.history = deque(maxlen=120)
         self.stats = {}
         self.status = "Filling replay"
@@ -65,10 +64,9 @@ class TrainingPanel:
         if self.live is not None:
             self.live.update(self.render(), refresh=True)
         else:
-            arm = f" arm={stats['Loss/arm_actor']:.5f}" if "Loss/arm_actor" in stats else ""
             print(
-                f"{self.stage} iteration {iteration}: WM={stats['WorldModel/loss']:.5f} "
-                f"leg={stats['Loss/leg_actor']:.5f}{arm} "
+                f"Training iteration {iteration}: WM={stats['WorldModel/loss']:.5f} "
+                f"leg={stats['Loss/leg_actor']:.5f} arm={stats['Loss/arm_actor']:.5f} "
                 f"{stats['Perf/total_fps']:,.0f} steps/s",
                 flush=True,
             )
@@ -168,6 +166,6 @@ class TrainingPanel:
                 table,
                 footer,
             ),
-            title="2PWBC | MuJoCo",
+            title="2PWBC",
             border_style="bright_blue",
         )

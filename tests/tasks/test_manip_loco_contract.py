@@ -110,7 +110,7 @@ def test_go2_arm_config_uses_manager_terms():
 def test_wbc2p_unified_frame_matches_reference_layout():
     """Unified2's 63 entries must retain the original observation semantics."""
     pytest.importorskip("mujoco", reason="mujoco not installed")
-    cfg = compose_config("wbc2p", "mujoco", ["stage=stage2"], task="go2")
+    cfg = compose_config("wbc2p", "mujoco", [], task="go2")
     cfg.algo.num_envs = 1
     cfg.env.domain_rand.update(_DISABLED_DOMAIN_RAND)
     env = _make_wm_env(cfg, 1)
@@ -128,7 +128,7 @@ def test_wbc2p_unified_frame_matches_reference_layout():
         np.testing.assert_allclose(frame[:, 48:51], [[0.4, -0.2, 0.1]], atol=1e-6)
         np.testing.assert_allclose(frame[:, 59:63], np.sin(2 * np.pi * command.feet_phase))
         np.testing.assert_allclose(state.obs["critic"][:, -9:-7], 0.0)
-        assert float(state.info["wbc2p_hybrid_beta"]) == pytest.approx(0.5)
+        assert state.info["wbc2p_reward"].shape == (1, 2)
         np.testing.assert_allclose(state.reward, state.info["wbc2p_reward"][:, 0])
         assert "wbc2p/reward_raw" in state.info["log"]
         assert 0.0 <= state.info["log"]["wbc2p/leg_target_clip_fraction"] <= 1.0
@@ -160,10 +160,10 @@ def test_wbc2p_contact_reward_uses_stance_phase_when_standing():
 
 
 @pytest.mark.slow
-def test_wbc2p_stage1_reward_excludes_frozen_arm_from_leg_penalties():
+def test_wbc2p_arm_action_has_independent_rate_penalty():
     pytest.importorskip("mujoco", reason="mujoco not installed")
     cfg = compose_config(
-        "wbc2p", "mujoco", ["stage=stage1", "reward.raibert_heuristic.weight=-10.0"], task="go2"
+        "wbc2p", "mujoco", ["reward.raibert_heuristic.weight=-10.0"], task="go2"
     )
     cfg.algo.num_envs = 1
     cfg.env.domain_rand.update(_DISABLED_DOMAIN_RAND)
@@ -179,7 +179,7 @@ def test_wbc2p_stage1_reward_excludes_frozen_arm_from_leg_penalties():
         )
         assert force_view.dimensions == (3, 3, 3, 3)
         assert log["reward/action_rate"] == pytest.approx(0.0)
-        assert log["reward/dof_pos_limits"] == pytest.approx(0.0)
+        assert log["reward/arm_action_rate"] < 0.0
         assert log["reward/raibert_heuristic"] < 0.0
         assert log["wbc2p/reward_leg"] == pytest.approx(
             log["wbc2p/leg_positive"] * log["wbc2p/leg_penalty_factor"]

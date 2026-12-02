@@ -152,7 +152,7 @@ def push(history, frame):
 class DualPolicy(nn.Module):
     ARM_WIDTH = 20
 
-    def __init__(self, defaults, history, hidden, stage2, planner_scale, clip, *, bf16=False, wheel_bounds=None, has_gait_phase=True, gait_thresholds=None):
+    def __init__(self, defaults, history, hidden, planner_scale, clip, *, bf16=False, wheel_bounds=None, has_gait_phase=True, gait_thresholds=None):
         super().__init__()
         self.register_buffer("defaults", defaults)
         self.history = history
@@ -170,7 +170,7 @@ class DualPolicy(nn.Module):
         self.leg_width = 52 + 2 * (self.arm_start - 12) + (4 if self.has_gait_phase else 0)
         self.register_buffer("wheel_bounds", wheel_bounds, persistent=False)
         self.leg = Actor(self.leg_width, history, hidden, self.arm_start, bf16=bf16)
-        self.arm = Actor(self.ARM_WIDTH, history, hidden, 8, bf16=bf16) if stage2 else None
+        self.arm = Actor(self.ARM_WIDTH, history, hidden, 8, bf16=bf16)
 
     def zeros(self, n):
         return (
@@ -189,19 +189,13 @@ class DualPolicy(nn.Module):
         ee_goal = torch.cat((cart_to_sphere(command[..., -6:-3]), command[..., -3:]), -1)
         arm_frame = torch.cat((pos[..., self.arm_start:], previous_action[..., self.arm_start:], ee_goal, rpy), -1)
         arm_history = push(histories[1], arm_frame)
-        if self.arm is None:
-            arm_action = torch.zeros_like(pos[..., self.arm_start:])
-            plan = command[..., 3:5]
-            raw_plan = torch.zeros_like(plan)
-        else:
-            arm_action, raw = self.arm(arm_history).split((6, 2), -1)
-            if noise is not None:
-                arm_action = arm_action + noise[..., self.arm_start:self.arm_start + 6]
-                raw = raw + noise[..., self.arm_start + 6:]
-            plan, raw_plan = self.plan(raw)
+        arm_action, raw = self.arm(arm_history).split((6, 2), -1)
+        if noise is not None:
+            arm_action = arm_action + noise[..., self.arm_start:self.arm_start + 6]
+            raw = raw + noise[..., self.arm_start + 6:]
+        plan, raw_plan = self.plan(raw)
         vel = command[..., :3]
         gravity = -rotate(inverse(quat), unit(quat, 2))
-        goal = ee_goal if self.arm is not None else torch.zeros_like(ee_goal)
         leg_features = (
             gravity,
             pos[..., :12],
@@ -209,7 +203,7 @@ class DualPolicy(nn.Module):
             previous_action[..., :self.arm_start],
             vel * self.velocity_scale,
             plan,
-            goal,
+            ee_goal,
             rpy,
         )
         if self.has_gait_phase:

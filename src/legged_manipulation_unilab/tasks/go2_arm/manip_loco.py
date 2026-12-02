@@ -188,22 +188,9 @@ class HistoryConfig:
 
 
 @dataclass
-class ArmStageConfig:
-    freeze_arm_joints: bool = False
-    disable_ee_goal_trajectory: bool = False
-    fixed_ee_goal_cart: list[float] = field(default_factory=lambda: [0.15, 0.0, 0.25])
-
-
-@dataclass
 class WBCSwitchConfig:
-    """Stage-2 hybrid reward/cross-head ramp, expressed in env steps."""
+    """Task observation and control representation."""
 
-    start_steps: int = 0
-    duration_steps: int = 2400
-    # Unified RoboDuet's hybrid profile reduces the two base tracking scales
-    # relative to the pretrained locomotion profile.
-    hybrid_tracking_lin_vel_ratio: float = 0.7
-    hybrid_tracking_ang_vel_ratio: float = 0.5
     use_unified_observation: bool = False
     world_model_control: bool = False
 
@@ -221,12 +208,10 @@ class Go2ArmManipLocoCfg(Go2ArmBaseCfg):  # pyright: ignore[reportIncompatibleVa
     reward_parameters: RewardParameters = field(default_factory=RewardParameters)
     reward_term_type: ClassVar[type[ManipLocoReward]] = Go2ArmReward
     imagined_reward_class: str = "legged_manipulation_unilab.tasks.go2_arm.rewards.Go2ImaginedRewards"
-    stage2_disabled_rewards: tuple[str, ...] = ("raibert_heuristic",)
     sensor: Go2ArmSensor = field(default_factory=Go2ArmSensor)
     domain_rand: dict[str, Any] = field(default_factory=dict)
     goal_ee: EEGoalConfig = field(default_factory=EEGoalConfig)
     history: HistoryConfig = field(default_factory=HistoryConfig)
-    arm_stage: ArmStageConfig = field(default_factory=ArmStageConfig)
     wbc_switch: WBCSwitchConfig = field(default_factory=WBCSwitchConfig)
     curriculum_config: CurriculumConfig = field(default_factory=CurriculumConfig)
     wm_collector_observations: bool = False

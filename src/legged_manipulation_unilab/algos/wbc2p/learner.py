@@ -48,7 +48,6 @@ class Learner:
     def __init__(self, task, bridge, cfg, device):
         self.cfg, self.task, self.bridge = cfg, task, bridge
         self.device = torch.device(device)
-        self.stage2 = task.stage2
         self.layout = bridge.layout
         self.rng = np.random.default_rng(int(cfg.algo.seed) + 1)
         context_dim = bridge.context().shape[-1]
@@ -59,7 +58,6 @@ class Learner:
             task.defaults,
             cfg.policy.history_length,
             cfg.policy.hidden_dims,
-            self.stage2,
             cfg.policy.planner_scale,
             task.cfg.control_config.clip_actions,
             bf16=True,
@@ -72,7 +70,7 @@ class Learner:
                 if task.cfg.asset.wheel_joint_names else None
             ),
         ).to(device)
-        self.names = ("leg", "arm") if self.stage2 else ("leg",)
+        self.names = ("leg", "arm")
         critic_width = self.world.rep_dim + self.layout.joint_count + bridge.command_dim + 4 + context_dim + 1 + 7
         self.critics = nn.ModuleDict(
             {name: mlp(critic_width, cfg.policy.hidden_dims, 1) for name in self.names}
@@ -80,11 +78,12 @@ class Learner:
         for critic in self.critics.values():
             nn.init.zeros_(critic[-1].weight)
             nn.init.zeros_(critic[-1].bias)
-        self.modules = {"world_model": self.world, "leg_actor": self.policy.leg}
-        rates = {"world_model": cfg.world_model.learning_rate, "leg_actor": cfg.optimizer.leg_lr}
-        if self.stage2:
-            self.modules["arm_actor"] = self.policy.arm
-            rates["arm_actor"] = cfg.optimizer.arm_lr
+        self.modules = {"world_model": self.world, "leg_actor": self.policy.leg, "arm_actor": self.policy.arm}
+        rates = {
+            "world_model": cfg.world_model.learning_rate,
+            "leg_actor": cfg.optimizer.leg_lr,
+            "arm_actor": cfg.optimizer.arm_lr,
+        }
         for name in self.names:
             self.modules[f"{name}_critic"] = self.critics[name]
             rates[f"{name}_critic"] = cfg.optimizer.critic_lr
@@ -261,10 +260,10 @@ class Learner:
         return leg, arm, done, ee
 
     def train_policies(self, batch):
-        # Stage 2 backpropagates twice through the same compiled rollout.
+        # The two actors backpropagate twice through the same compiled rollout.
         context = (
             functorch_config.patch(donated_buffer=False)
-            if self.stage2 and self.cfg.training.compile
+            if self.cfg.training.compile
             else nullcontext()
         )
         with context:
@@ -323,7 +322,7 @@ class Learner:
         gamma = self.cfg.bptt.gamma
         history = leg_history, arm_history
         states, controllers, plans = [s], [ctrl], []
-        beta = self.cfg.cooperation.beta if self.stage2 else 0.0
+        beta = self.cfg.cooperation.beta
         for command in schedule[:-1].unbind(0):
             s, ctrl, history, plan = self.imag_step(s, ctrl, context, command, history)
             states.append(s)
@@ -339,9 +338,7 @@ class Learner:
             states[:-1], states[1:], schedule[:-1], plans,
             controllers[:-1], controllers[1:], elapsed_batch,
         )
-        rewards = {"leg": leg + beta * arm}
-        if self.stage2:
-            rewards["arm"] = arm + beta * leg
+        rewards = {"leg": leg + beta * arm, "arm": arm + beta * leg}
         alive = survival_prefix(probability) if self.cuda_graph else (1 - probability).cumprod(dim=0)
         survival = alive[-1]
         continuation = torch.cat((torch.ones_like(alive[:1]), alive[:-1]))

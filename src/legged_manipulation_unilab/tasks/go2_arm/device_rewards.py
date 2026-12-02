@@ -70,8 +70,7 @@ class DeviceRewards:
         self.torque_names = tuple(f"{name}_torque" for name in env.scene["robot"].joint_names)
         self.collision_groups = self.task.sensor.leg_collision_groups or _LEG_COLLISION_SENSOR_GROUPS
         self.limit_joints = tuple(range(12))
-        if not self.task.arm_stage.freeze_arm_joints:
-            self.limit_joints += tuple(range(self.default.shape[-1] - 6, self.default.shape[-1]))
+        self.limit_joints += tuple(range(self.default.shape[-1] - 6, self.default.shape[-1]))
         limits = env.robot_state.entity.data.soft_joint_pos_limits(env.device)[self.limit_joints, :]
         midpoint = limits.mean(-1)
         half_range = (limits[:, 1] - limits[:, 0]) * (0.5 * self.cfg.soft_dof_pos_limit)

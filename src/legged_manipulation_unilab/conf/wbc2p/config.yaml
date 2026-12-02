@@ -2,8 +2,6 @@ defaults:
   - task: go2/mujoco
   - _self_
 
-stage: stage1
-
 algo:
   algo: wbc2p
   algo_log_name: wbc2p
@@ -12,7 +10,7 @@ algo:
   num_steps_per_env: 24
   # When set, overrides the fixed collection length for each learning update.
   utd: 0.4
-  max_iterations: 1000
+  max_iterations: 3000
   save_interval: 100
   load_run: "-1"
   checkpoint: -1
@@ -36,9 +34,6 @@ env:
   post_step_forward_sensor: true
   adaptive_chunk_size: true
   chunk_size: null
-  arm_stage:
-    freeze_arm_joints: ${wm_stage1:${stage}}
-    disable_ee_goal_trajectory: ${wm_stage1:${stage}}
   wbc_switch:
     world_model_control: true
 

@@ -23,7 +23,6 @@ def test_mjwarp_control_and_randomization(robot, width, graph):
     pytest.importorskip("mujoco_warp")
     pytest.importorskip("warp")
     cfg = compose_config("wbc2p", "mjwarp", [
-        "stage=stage2",
         f"training.cuda_graph={str(graph).lower()}",
         "env.domain_rand.enabled=true",
         "env.domain_rand.randomize_action_delay=true",
@@ -35,7 +34,7 @@ def test_mjwarp_control_and_randomization(robot, width, graph):
         env.set_autoreset(False)
         env.reset(seed=31)
         bridge = TaskBridge(env)
-        task = Task(bridge, True, cfg.bptt.termination_softness).to(env.device)
+        task = Task(bridge, cfg.bptt.termination_softness).to(env.device)
         assert env.backend.backend_type == "mjwarp"
         assert bridge.layout.joint_count == width
         assert bridge.action.action_delayed.all()
@@ -85,15 +84,15 @@ def test_mjwarp_control_and_randomization(robot, width, graph):
 
 
 @pytest.mark.slow
-def test_cuda_graph_preserves_updates_across_stages(tmp_path):
+def test_cuda_graph_preserves_updates_on_resume(tmp_path):
     if not torch.cuda.is_available():
         pytest.skip("MJWarp requires CUDA")
     pytest.importorskip("mujoco_warp")
     device = "cuda:0"
     checkpoint = None
-    for stage in ("stage1", "stage2"):
+    for run_number in (1, 2):
         cfg = compose_config("wbc2p", "mjwarp", [
-            f"stage={stage}", "training.cuda_graph=true", "world_model.hidden_dims=[32,32]",
+            "training.cuda_graph=true", "world_model.hidden_dims=[32,32]",
             "world_model.prediction_window=3", "world_model.batch_size=8",
             "policy.hidden_dims=[32,32]", "bptt.horizon=4", "bptt.batch_size=8",
             "bptt.critic_epochs=2",
@@ -103,7 +102,7 @@ def test_cuda_graph_preserves_updates_across_stages(tmp_path):
             env.set_autoreset(False)
             env.reset(seed=13)
             bridge = TaskBridge(env)
-            learner = Learner(Task(bridge, stage == "stage2", 0.08).to(device), bridge, cfg, device)
+            learner = Learner(Task(bridge, 0.08).to(device), bridge, cfg, device)
             if checkpoint is not None:
                 assert resume(learner, checkpoint, cfg) == 3
             replay = Replay(16, env.num_envs, device, 17)
@@ -125,17 +124,15 @@ def test_cuda_graph_preserves_updates_across_stages(tmp_path):
                     assert torch.isfinite(stats[f"Loss/{name}_critic"])
             assert learner.wm_update.replays == 11
             assert learner.actor_update.replays == learner.critic_update.replays == 2
-            inherited = 2 if stage == "stage2" else 1
             expected = {
-                "world_model": 12 * inherited, "leg_actor": 3 * inherited,
-                "leg_critic": 24 * inherited,
+                "world_model": 12 * run_number, "leg_actor": 3 * run_number,
+                "leg_critic": 24 * run_number,
             }
-            if stage == "stage2":
-                expected.update(arm_actor=3, arm_critic=24)
+            expected.update(arm_actor=3 * run_number, arm_critic=24 * run_number)
             for name, opt in learner.optimizers.items():
                 assert opt.param_groups[0]["fused"] and opt.param_groups[0]["capturable"]
                 assert all(s["step"].item() == expected[name] for s in opt.state.values())
-            if stage == "stage1":
+            if run_number == 1:
                 save_checkpoint(tmp_path, 2, learner, cfg)
                 checkpoint = torch.load(tmp_path / "model_2.pt", map_location=device, weights_only=True)
             else:
@@ -157,16 +154,15 @@ def test_cuda_graph_preserves_updates_across_stages(tmp_path):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("stage", ["stage1", "stage2"])
 @pytest.mark.parametrize(
     ("robot", "host_reward"),
     [("go2", manager_env.Go2ArmReward), ("l1w", L1WArmReward)],
 )
-def test_device_rewards_match_host_and_replay_clocks(stage, robot, host_reward, monkeypatch):
+def test_device_rewards_match_host_and_replay_clocks(robot, host_reward, monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("MJWarp requires CUDA")
     pytest.importorskip("mujoco_warp")
-    cfg = compose_config("wbc2p", "mjwarp", [f"stage={stage}"], task=robot)
+    cfg = compose_config("wbc2p", "mjwarp", [], task=robot)
     env = _make_env(cfg, 4, collector_observations=True, device="cuda:0")
     try:
         env.set_autoreset(False)
@@ -185,8 +181,7 @@ def test_device_rewards_match_host_and_replay_clocks(stage, robot, host_reward, 
         command.set_velocity_command([0.4, 0.2, 0.3])
         # Expire only two rows on the next step to exercise masked EE sampling.
         command.time_left.fill_(0.04)
-        if stage == "stage2":
-            command._arm_goal_timer[[0, 2]] = command._traj_total_steps[[0, 2]] - 1
+        command._arm_goal_timer[[0, 2]] = command._traj_total_steps[[0, 2]] - 1
         snapshot = bridge.command_state()
         assert snapshot.is_cuda
         schedule = bridge.command_schedule(snapshot.cpu().numpy(), 4, np.random.default_rng(2))
@@ -220,11 +215,10 @@ def test_device_rewards_match_host_and_replay_clocks(stage, robot, host_reward, 
         ids = torch.tensor([1], device=env.device)
         for index in range(5):
             plan = torch.tensor([0.25, -0.2], device=env.device).expand(env.num_envs, -1)
-            if stage == "stage2":
-                command.set_body_plan(plan, 2 * plan)
+            command.set_body_plan(plan, 2 * plan)
             result = env.step(action * (index + 1) / 5)
             assert result.info["log"]["reward/orientation_control"].is_cuda
-            if index == 0 and stage == "stage2":
+            if index == 0:
                 torch.testing.assert_close(command._arm_goal_timer[[0, 2]], torch.zeros(2, device=env.device, dtype=torch.int32))
                 torch.testing.assert_close(command._arm_goal_timer[[1, 3]], torch.ones(2, device=env.device, dtype=torch.int32))
             if index == 2:

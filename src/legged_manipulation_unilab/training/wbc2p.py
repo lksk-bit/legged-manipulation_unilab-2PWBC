@@ -62,8 +62,29 @@ def load_checkpoint(path, device):
 
             scene["model_file"] = str(ASSETS_ROOT_PATH / "robots/l1_w_arm/scene_2pwbc.xml")
         data["format"] = "wbc2p_v1"
-    if data.get("format") != "wbc2p_v1":
-        raise ValueError(f"{path} is not a 2PWBC checkpoint")
+    if data.get("format") == "wbc2p_v1":
+        cfg = data["config"]
+        env = cfg["env"]
+        cfg.pop("stage", None)
+        env.pop("arm_stage", None)
+        switch = env.get("wbc_switch", {})
+        switch.pop("start_steps", None)
+        switch.pop("duration_steps", None)
+        for term, key, default in (
+            ("tracking_lin_vel", "hybrid_tracking_lin_vel_ratio", 0.7),
+            ("tracking_ang_vel", "hybrid_tracking_ang_vel_ratio", 0.5),
+        ):
+            factor = switch.pop(key, default)
+            if term in cfg.get("reward", {}):
+                cfg["reward"][term]["weight"] *= factor
+        for term in env.pop("stage2_disabled_rewards", ()):
+            if term in cfg.get("reward", {}):
+                cfg["reward"][term]["weight"] = 0.0
+        data["format"] = "wbc2p_v2"
+    if data.get("format") != "wbc2p_v2":
+        raise ValueError(f"{path} is not a full 2PWBC checkpoint")
+    if not {"arm_actor", "leg_actor"}.issubset(data["modules"]):
+        raise ValueError("Whole-body control requires a checkpoint containing both actors")
     # Retired reward settings remain in the configs embedded in older checkpoints.
     retired_parameters = {
         "L1WArmManipLoco": (
@@ -97,7 +118,7 @@ def save_checkpoint(run, iteration, learner, cfg):
     config = OmegaConf.to_container(cfg, resolve=True)
     _save_atomic(
         {
-            "format": "wbc2p_v1",
+            "format": "wbc2p_v2",
             "iteration": iteration,
             "config": config,
             "modules": {k: v.state_dict() for k, v in learner.modules.items()},
@@ -137,7 +158,7 @@ def resume(learner, checkpoint, cfg):
     if checkpoint["modules"]["leg_actor"]["normalizer.mean"].numel() != learner.policy.leg_width:
         raise ValueError(
             "Checkpoint gait-phase observation width differs from the current task. "
-            "Start Stage 1 from scratch with the current gait configuration."
+            "Start training from scratch with the current gait configuration."
         )
     saved_history = saved["policy"]["history_length"]
     if saved_history != learner.policy.history:
@@ -146,26 +167,25 @@ def resume(learner, checkpoint, cfg):
             f"but training is configured for {learner.policy.history}. "
             f"Set policy.history_length={saved_history} to resume."
         )
-    source = saved["stage"]
-    if cfg.stage == "stage1" and source == "stage2":
-        raise ValueError("Cannot resume Stage-1 from Stage-2")
+    required = learner.modules.keys()
+    for field in ("modules", "optimizers"):
+        missing = required - checkpoint[field].keys()
+        if missing:
+            raise ValueError(f"Checkpoint is missing {field}: {', '.join(sorted(missing))}")
     for name, module in learner.modules.items():
-        if name in checkpoint["modules"]:
-            module.load_state_dict(checkpoint["modules"][name])
-            opt = learner.optimizers[name]
-            saved_opt = checkpoint["optimizers"][name]
-            live_options = ("lr", "fused", "capturable", "foreach")
-            groups = [
-                {**saved_group, **{key: live_group[key] for key in live_options}}
-                for saved_group, live_group in zip(saved_opt["param_groups"], opt.param_groups, strict=True)
-            ]
-            opt.load_state_dict({**saved_opt, "param_groups": groups})
-            if not learner.cuda_graph:
-                for state in opt.state.values():
-                    if isinstance(state.get("step"), torch.Tensor):
-                        state["step"] = state["step"].cpu()
-        elif source == cfg.stage:
-            raise ValueError(f"Checkpoint is missing {name}")
+        module.load_state_dict(checkpoint["modules"][name])
+        opt = learner.optimizers[name]
+        saved_opt = checkpoint["optimizers"][name]
+        live_options = ("lr", "fused", "capturable", "foreach")
+        groups = [
+            {**saved_group, **{key: live_group[key] for key in live_options}}
+            for saved_group, live_group in zip(saved_opt["param_groups"], opt.param_groups, strict=True)
+        ]
+        opt.load_state_dict({**saved_opt, "param_groups": groups})
+        if not learner.cuda_graph:
+            for state in opt.state.values():
+                if isinstance(state.get("step"), torch.Tensor):
+                    state["step"] = state["step"].cpu()
     return int(checkpoint["iteration"]) + 1
 
 
@@ -399,17 +419,10 @@ class Collector:
             batch["state"], batch["target"], batch["context"], batch["next_state"]
         )
         learner.policy.leg.normalizer.update(leg_frame)
-        if learner.policy.arm is not None:
-            learner.policy.arm.normalizer.update(arm_frame)
+        learner.policy.arm.normalizer.update(arm_frame)
         self.replay.append_many(
             torch.stack(dones),
             **replay_fields,
-            stage=torch.full(
-                (steps, env.num_envs),
-                2 if learner.stage2 else 1,
-                dtype=torch.int8,
-                device=self.replay.storage_device,
-            ),
             leg_frame=leg_frame,
             arm_frame=arm_frame,
         )
@@ -474,24 +487,12 @@ def resolve_training_device(cfg):
 
 
 def train(cfg):
-    if cfg.stage not in ("stage1", "stage2"):
-        raise ValueError("stage must be stage1 or stage2")
     if cfg.world_model.representation != "gencoord" or cfg.policy.plan_vel:
         raise ValueError("2PWBC supports gencoord and a pitch/roll-only planner")
     if cfg.env.control_config.arm_action_mode != "raw":
         raise ValueError("2PWBC requires the raw arm actuator interface")
-    stage1 = cfg.stage == "stage1"
-    if (
-        cfg.env.arm_stage.freeze_arm_joints != stage1
-        or cfg.env.arm_stage.disable_ee_goal_trajectory != stage1
-        or not cfg.env.wbc_switch.world_model_control
-        or not cfg.env.wbc_switch.use_unified_observation
-        or cfg.env.wbc_switch.start_steps != 0
-        or cfg.env.wbc_switch.duration_steps != 0
-    ):
-        raise ValueError(
-            "Use stage=stage1 or stage=stage2 to select the control and reward contract"
-        )
+    if not (cfg.env.wbc_switch.world_model_control and cfg.env.wbc_switch.use_unified_observation):
+        raise ValueError("Training requires whole-body control and unified observations")
     if cfg.replay.storage_device not in ("learner", "cpu"):
         raise ValueError("replay.storage_device must be learner or cpu")
     if cfg.replay.capacity < cfg.world_model.prediction_window:
@@ -534,13 +535,12 @@ def train(cfg):
         if str(cfg.algo.load_run) == "-1"
         else checkpoint_path(cfg.algo.load_run, cfg.algo.checkpoint)
     )
-    run_label = "joint" if cfg.stage == "stage2" and source is None else cfg.stage
     run = (
         Path(cfg.training.log_dir)
         if cfg.training.log_dir
         else Path(cfg.training.log_root)
         / str(cfg.training.task_name)
-        / f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_{time.time_ns() % 1000000000:09d}_{run_label}"
+        / f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_{time.time_ns() % 1000000000:09d}"
     )
     run.mkdir(parents=True, exist_ok=True)
     with FileLock(run / ".training.lock", timeout=0):
@@ -555,8 +555,6 @@ def _train_run(cfg, run, source, device, steps_per_update):
     ):
         raise ValueError(f"Continuing {run} requires its latest checkpoint")
     checkpoint_data = load_checkpoint(source, device) if source else None
-    if continuing and checkpoint_data["config"]["stage"] != cfg.stage:
-        raise ValueError(f"Continuing {run} requires the same training stage")
     if continuing:
         saved_backend = checkpoint_data["config"]["training"].get("sim_backend", "mujoco")
         if saved_backend != cfg.training.sim_backend:
@@ -566,8 +564,7 @@ def _train_run(cfg, run, source, device, steps_per_update):
         env.set_autoreset(False)
         env.reset(seed=cfg.algo.seed)
         bridge = TaskBridge(env)
-        stage2 = cfg.stage == "stage2"
-        task = Task(bridge, stage2, cfg.bptt.termination_softness).to(device)
+        task = Task(bridge, cfg.bptt.termination_softness).to(device)
         learner = Learner(task, bridge, cfg, device)
         start = resume(learner, checkpoint_data, cfg) if checkpoint_data is not None else 0
         del checkpoint_data
@@ -580,11 +577,10 @@ def _train_run(cfg, run, source, device, steps_per_update):
             )
         precision = "BF16 MLP / FP32 state" if device.type == "cuda" else "FP32"
         sim = cfg.training.sim_backend
-        print(f"2PWBC {cfg.stage} using {sim} on {device} ({precision}): {run.resolve()}", flush=True)
+        print(f"2PWBC training using {sim} on {device} ({precision}): {run.resolve()}", flush=True)
         if learner.cuda_graph:
             print("CUDA Graph enabled for collection and learner updates", flush=True)
         panel = TrainingPanel(
-            cfg.stage,
             device,
             env.num_envs,
             cfg.algo.max_iterations,
@@ -735,7 +731,6 @@ def play(path, device=None, speed=1.0, *, keyboard=True, sim=None):
             defaults,
             cfg.policy.history_length,
             cfg.policy.hidden_dims,
-            cfg.stage == "stage2",
             cfg.policy.planner_scale,
             env.cfg.control_config.clip_actions,
             wheel_bounds=wheel_action_bounds(env),
@@ -748,8 +743,7 @@ def play(path, device=None, speed=1.0, *, keyboard=True, sim=None):
             ),
         ).to(device)
         policy.leg.load_state_dict(ckpt["modules"]["leg_actor"])
-        if policy.arm is not None:
-            policy.arm.load_state_dict(ckpt["modules"]["arm_actor"])
+        policy.arm.load_state_dict(ckpt["modules"]["arm_actor"])
         run_keyboard_viewer(PolicySession(env, policy.eval()), cfg, keyboard=keyboard)
     finally:
         env.close()

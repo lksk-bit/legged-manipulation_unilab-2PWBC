@@ -15,7 +15,7 @@ from legged_manipulation_unilab.training import wbc2p
 @pytest.mark.parametrize("sim", ["mujoco", "mjwarp", "motrix", "mtxwarp"])
 def test_wm_task_entrypoint(task, registered_name, sim, capsys, monkeypatch):
     monkeypatch.setattr(wbc2p, "train", lambda cfg: pytest.fail("Unexpected training"))
-    _main(play=False, argv=["--task", task, "--sim", sim, "--cfg", "stage=stage2"])
+    _main(play=False, argv=["--task", task, "--sim", sim, "--cfg"])
     cfg = OmegaConf.create(capsys.readouterr().out)
     assert cfg.training.task_name == registered_name
     assert cfg.training.sim_backend == sim
@@ -25,7 +25,6 @@ def test_wm_task_entrypoint(task, registered_name, sim, capsys, monkeypatch):
     assert cfg.bptt.batch_size == 512 and cfg.world_model.updates == 4
     assert cfg.env.domain_rand.enabled is False
     assert cfg.env.domain_rand.randomize_action_delay is False
-    assert cfg.env.arm_stage.freeze_arm_joints is False
     assert set(cfg.algo) == {
         "algo",
         "algo_log_name",
@@ -80,15 +79,14 @@ def test_motrixsim_alias():
 @pytest.mark.parametrize("task", ["go2", "l1w"])
 def test_joint_training_starts_without_checkpoint(task, tmp_path, monkeypatch):
     cfg = compose_config("wbc2p", "mujoco", [
-        "stage=stage2", "training.device=cpu", f"training.log_root={tmp_path}",
+        "training.device=cpu", f"training.log_root={tmp_path}",
     ], task=task)
     calls = []
     monkeypatch.setattr(wbc2p, "_train_run", lambda *args: calls.append(args))
     wbc2p.train(cfg)
     [(config, run, source, _, _)] = calls
-    assert source is None and run.name.endswith("_joint")
-    assert not config.env.arm_stage.freeze_arm_joints
-    assert not config.env.arm_stage.disable_ee_goal_trajectory
+    assert source is None and run.is_dir()
+    assert run.parent == tmp_path / config.training.task_name
 
 
 @pytest.mark.parametrize(("device", "enabled"), [("cuda:0", True), ("cpu", False)])

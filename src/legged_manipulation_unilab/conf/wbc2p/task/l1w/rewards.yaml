@@ -38,12 +38,12 @@ reward:
     params: {name: wheel_stand_still}
   tracking_lin_vel:
     func: ${reward_implementation.mujoco}
-    weight: 2.0
+    weight: 1.4
     params:
       name: tracking_lin_vel
   tracking_ang_vel:
     func: ${reward_implementation.mujoco}
-    weight: 1.0
+    weight: 0.5
     params:
       name: tracking_ang_vel
   lin_vel_z:
@@ -197,7 +197,6 @@ reward:
 
 env:
   imagined_reward_class: ${reward_implementation.imagined}
-  stage2_disabled_rewards: []
   reward_parameters:
     phase_transition_width: 0.08
     swing_reward_sigma: 0.01
