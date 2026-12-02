@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 from unilab.base.entity import Entity
-from unilab.dtype_config import get_global_dtype
 from unilab.envs.manager_based_rl_env import ManagerBasedRlEnv
 from unilab.managers.action_manager import ActionTerm, ActionTermCfg
 from unilab.managers.command_manager import CommandTerm, CommandTermCfg
 from unilab.managers.manager_base import ManagerTermBase
-from unilab.utils.rotation import (
+from unilab.utils.math import (
     np_matrix_from_quat,
-    np_quat_apply_batched,
-    np_quat_conjugate_batched,
+    np_quat_apply,
+    np_quat_conjugate,
     np_quat_from_euler_xyz,
-    np_quat_mul_batched,
+    np_quat_mul,
+    np_yaw_from_quat,
     np_yaw_quat,
 )
+from unisim.backend.base import SensorView
+from unisim.dr.interval import INTERVAL_TERM_BODY_FORCE, IntervalTermOp
+from unisim.dr.types import IntervalRandomizationPlan
 
+from legged_manipulation_unilab.sim_backends import DEVICE_BACKENDS
+from legged_manipulation_unilab.tasks.control import motion_thresholds, raw_joint_targets
 from legged_manipulation_unilab.tasks.geometry import (
     np_cartesian_to_spherical as _cart2sphere,
 )
@@ -33,7 +40,7 @@ from legged_manipulation_unilab.tasks.geometry import (
 
 def clip_ee_goal_cart(cart: np.ndarray, goal_ee: Any) -> np.ndarray:
     """Keep an interactive EE goal inside the configured spherical workspace."""
-    dtype = get_global_dtype()
+    dtype = np.float32
     value = np.asarray(cart, dtype=dtype).reshape(3)
     sphere = _cart2sphere(value[None, :])[0]
     sphere[0] = np.clip(sphere[0], *goal_ee.sphere_l_range)
@@ -56,7 +63,70 @@ def _command(env: Any) -> "Go2ArmManipLocoCommand":
     return term
 
 
+def _host_array(value: np.ndarray | torch.Tensor) -> np.ndarray:
+    return value.cpu().numpy() if isinstance(value, torch.Tensor) else value
+
+
 _UPVECTOR_SENSOR = "upvector"
+_YAW_FRAME_REWARDS = frozenset({
+    "orientation_control", "orientation_heuristic", "arm_manip_commands_tracking_combine",
+    "arm_control_limits", "arm_control_smoothness_1", "arm_dof_acc",
+    "object_distance", "object_distance_l2",
+})
+
+
+class RobotState:
+    """Task-side NumPy access to UniLab's CPU MuJoCo state and cold tables."""
+
+    def __init__(self, env: Go2ArmManagerBasedRlEnv):
+        self.env = env
+        self.entity = env.scene["robot"]
+        base = env.cfg.asset.base_name
+        self.root = env.bind_task_sensors(
+            tuple(f"track_{field}_w_{base}" for field in ("pos", "quat", "linvel", "angvel"))
+        )
+        self.default_joint_pos = self.entity.data.default_joint_pos(env.device).cpu().numpy()
+        self.default_root_state = self.entity.data.default_root_state(env.device).cpu().numpy()
+        self.soft_joint_pos_limits = self.entity.data.soft_joint_pos_limits(env.device).cpu().numpy()
+        self.actuator_ctrl_range = env._backend.get_actuator_ctrl_range()
+
+    def joints(self):
+        plan = self.env.scene.read_plan
+        if plan is not None and plan.ready:
+            return plan.joint_tensor_view(self.entity)
+        return self.entity.joint_tensor_view(self.env.device)
+
+    @property
+    def joint_pos(self):
+        if self.env._reward_host_joints is not None:
+            return self.env._reward_host_joints[0]
+        return self.joints().joint_pos.cpu().numpy()
+
+    @property
+    def joint_vel(self):
+        if self.env._reward_host_joints is not None:
+            return self.env._reward_host_joints[1]
+        return self.joints().joint_vel.cpu().numpy()
+
+    @property
+    def root_link_pos_w(self):
+        return self.root.read()[:, :3]
+
+    @property
+    def root_link_quat_w(self):
+        return self.root.read()[:, 3:7]
+
+    @property
+    def root_link_lin_vel_w(self):
+        return self.root.read()[:, 7:10]
+
+    @property
+    def root_link_ang_vel_w(self):
+        return self.root.read()[:, 10:13]
+
+    @property
+    def heading_w(self):
+        return np_yaw_from_quat(self.root_link_quat_w)
 
 
 def _normal_cdf(x: np.ndarray) -> np.ndarray:
@@ -87,7 +157,7 @@ def _wbc2p_desired_contact(phase: np.ndarray, command: np.ndarray, kappa: float)
         return _normal_cdf((p - offset) / kappa)
 
     stance = cdf(0.0) * (1.0 - cdf(0.5)) + cdf(1.0) * (1.0 - cdf(1.5))
-    return np.clip(stance, 0.0, 1.0).astype(get_global_dtype())
+    return np.clip(stance, 0.0, 1.0).astype(np.float32)
 
 
 _ARM_TOUCH_SENSORS = (
@@ -144,10 +214,10 @@ class Go2ArmIKAction(ActionTerm):
         self._arm_dof_ids = np.asarray(
             env._backend.get_joint_dof_indices(cfg_task.asset.arm_joint_names), dtype=np.intp
         )
-        self._ee_pos_view = env.scene.bind_sensor_data((cfg_task.sensor.ee_local_pos,))
-        self._ee_quat_view = env.scene.bind_sensor_data((cfg_task.sensor.ee_local_quat,))
-        self._arm_ref_quat_view = env.scene.bind_sensor_data((cfg_task.sensor.arm_ref_world_quat,))
-        dtype = get_global_dtype()
+        self._ee_pos_view = env.bind_task_sensors((cfg_task.sensor.ee_local_pos,))
+        self._ee_quat_view = env.bind_task_sensors((cfg_task.sensor.ee_local_quat,))
+        self._arm_ref_quat_view = env.bind_task_sensors((cfg_task.sensor.arm_ref_world_quat,))
+        dtype = np.float32
         self._raw_actions = np.zeros((env.num_envs, self._action_dim), dtype=dtype)
         self._target = np.zeros_like(self._raw_actions)
         self._previous_target = np.zeros_like(self._raw_actions)
@@ -167,17 +237,43 @@ class Go2ArmIKAction(ActionTerm):
         self._stand_action_smoothing = float(cfg_task.control_config.stand_action_smoothing)
         if not 0.0 <= self._stand_action_smoothing < 1.0:
             raise ValueError("control_config.stand_action_smoothing must be in [0, 1)")
+        self._on_device = env.backend.backend_type in DEVICE_BACKENDS
+        self._position_rows = np.r_[0:12, self._arm_start:self._action_dim]
+        self._wheel_rows = slice(12, self._arm_start)
+        self.device_action_step = self._process_device_actions
+        if self._on_device:
+            if cfg_task.control_config.arm_action_mode != "raw":
+                raise ValueError("MJWarp 2PWBC requires raw arm joint control")
+            for name in (
+                "_raw_actions", "_target", "_previous_target", "_last_last_target",
+                "_unclipped_target", "_previous_unclipped_target", "_last_last_unclipped_target",
+                "_leg_target_clip_fraction", "_has_previous_leg_target", "action_delayed",
+            ):
+                setattr(self, name, torch.as_tensor(getattr(self, name), device=env.device))
+            control = cfg_task.control_config
+            self._default = entity.data.default_joint_pos(env.device)
+            self._ranges = torch.as_tensor(
+                env.backend.get_actuator_ctrl_range(), dtype=torch.float32, device=env.device
+            )
+            self._leg_scale = self._default.new_full((12,), control.action_scale)
+            self._leg_scale[::3] *= control.hip_action_scale_reduction
+            self._thresholds = self._default.new_tensor(motion_thresholds(cfg_task))
 
     @property
     def action_dim(self) -> int:
         return self._action_dim
 
     @property
-    def raw_action(self) -> np.ndarray:
-        return self._raw_actions
+    def raw_action(self) -> torch.Tensor:
+        return torch.as_tensor(self._raw_actions, device=self._env.device)
 
-    def reset(self, env_ids: np.ndarray | slice | None = None) -> None:
-        ids = env_ids if env_ids is not None else slice(None)
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        ids = (
+            env_ids.cpu().numpy()
+            if isinstance(env_ids, torch.Tensor) and not self._on_device else env_ids
+        )
+        if ids is None:
+            ids = slice(None)
         self._raw_actions[ids] = 0.0
         self._target[ids] = 0.0
         self._previous_target[ids] = 0.0
@@ -188,11 +284,14 @@ class Go2ArmIKAction(ActionTerm):
         self._leg_target_clip_fraction[ids] = 0.0
         self._has_previous_leg_target[ids] = False
         if self._randomize_action_delay:
-            self.action_delayed[ids] = (
-                self._env.rng.random(self.action_delayed[ids].shape) < self._action_delay_probability
-            )
+            sampled = self._env.rng.random(self.action_delayed[ids].shape) < self._action_delay_probability
+            self.action_delayed[ids] = sampled if self._on_device else sampled.cpu().numpy()
 
-    def process_actions(self, actions: np.ndarray) -> None:
+    def process_actions(self, actions: torch.Tensor) -> None:
+        if self._on_device:
+            self.device_action_step(actions)
+            return
+        actions = actions.cpu().numpy()
         if actions.shape != (self.num_envs, self._action_dim):
             raise ValueError(f"Go2Arm action shape must be {(self.num_envs, self._action_dim)}")
         if not np.isfinite(actions).all():
@@ -207,9 +306,9 @@ class Go2ArmIKAction(ActionTerm):
         exec_actions = self._raw_actions
         if self._fixed_action_delay or self._randomize_action_delay:
             exec_actions = np.where(
-                self.action_delayed[:, None], self._env.action_manager.prev_action, self._raw_actions
+                self.action_delayed[:, None], self._env.action_manager.prev_action.cpu().numpy(), self._raw_actions
             )
-        default = self._entity.data.default_joint_pos
+        default = self._env.robot_state.default_joint_pos
         leg_action = exec_actions[:, :12].copy()
         hip_scale = float(self._task_cfg.control_config.hip_action_scale_reduction)
         leg_action[:, [0, 3, 6, 9]] *= hip_scale
@@ -243,9 +342,9 @@ class Go2ArmIKAction(ActionTerm):
                 )
             elif mode == "ik":
                 command = _command(self._env)
-                ee_pos = np.asarray(self._ee_pos_view.read(), dtype=get_global_dtype())
+                ee_pos = np.asarray(self._ee_pos_view.read(), dtype=np.float32)
                 ee_quat = self._ee_quat_view.read()
-                arm_pos = self._entity.data.joint_pos[:, self._joint_ids[self._arm_rows]]
+                arm_pos = self._env.robot_state.joint_pos[:, self._joint_ids[self._arm_rows]]
                 dq = self._compute_arm_ik_delta(
                     command.curr_ee_goal_cart,
                     ee_pos,
@@ -268,7 +367,7 @@ class Go2ArmIKAction(ActionTerm):
         )
         self._target[:, self._arm_start:] = arm_target
         self._unclipped_target[:] = self._target
-        ranges = self._entity.data.actuator_ctrl_range
+        ranges = self._env.robot_state.actuator_ctrl_range
         self._leg_target_clip_fraction[:] = np.mean(
             (self._target[:, :12] < ranges[:12, 0])
             | (self._target[:, :12] > ranges[:12, 1]),
@@ -277,15 +376,44 @@ class Go2ArmIKAction(ActionTerm):
         np.clip(self._target, ranges[:, 0], ranges[:, 1], out=self._target)
         self._has_previous_leg_target[:] = True
 
+    def _process_device_actions(self, actions: torch.Tensor) -> None:
+        control = self._task_cfg.control_config
+        frozen = self._task_cfg.arm_stage.freeze_arm_joints
+        self._last_last_target.copy_(self._previous_target)
+        self._previous_target.copy_(self._target)
+        self._last_last_unclipped_target.copy_(self._previous_unclipped_target)
+        self._previous_unclipped_target.copy_(self._unclipped_target)
+        self._raw_actions.copy_(actions)
+        if frozen:
+            self._raw_actions[:, self._arm_start:].zero_()
+        executed = torch.where(
+            self.action_delayed[:, None], self._env.action_manager.prev_action, self._raw_actions
+        )
+        command = _command(self._env).command
+        blend = (command.abs() <= self._thresholds).all(-1) & self._has_previous_leg_target
+        raw = raw_joint_targets(
+            executed, self._default, self._leg_scale, control.wheel_action_scale,
+            0.0 if frozen else control.arm_action_scale,
+            self._previous_target, blend[:, None], self._stand_action_smoothing,
+        )
+        self._unclipped_target.copy_(raw)
+        self._target.copy_(raw.clamp(self._ranges[:, 0], self._ranges[:, 1]))
+        self._leg_target_clip_fraction.copy_((raw[:, :12] != self._target[:, :12]).float().mean(-1))
+        self._has_previous_leg_target.fill_(True)
+
     def apply_actions(self) -> None:
         if self._wheel_names:
-            position_rows = np.r_[0:12, self._arm_start:self._action_dim]
-            wheels = slice(12, self._arm_start)
+            position_rows = self._position_rows
+            wheels = self._wheel_rows
+            positions = self._target[:, position_rows]
+            velocities = self._target[:, wheels]
             self._entity.set_joint_position_target(
-                self._target[:, position_rows], joint_ids=self._joint_ids[position_rows]
+                positions.contiguous() if self._on_device else np.ascontiguousarray(positions),
+                joint_ids=self._joint_ids[position_rows],
             )
             self._entity.set_joint_velocity_target(
-                self._target[:, wheels], joint_ids=self._joint_ids[wheels]
+                velocities.contiguous() if self._on_device else np.ascontiguousarray(velocities),
+                joint_ids=self._joint_ids[wheels],
             )
         else:
             self._entity.set_joint_position_target(self._target, joint_ids=self._joint_ids)
@@ -331,6 +459,10 @@ class Go2ArmIKAction(ActionTerm):
 @dataclass(kw_only=True)
 class Go2ArmManipLocoCommandCfg(CommandTermCfg):
     def build(self, env: "ManagerBasedRlEnv") -> "Go2ArmManipLocoCommand":  # pyright: ignore[reportIncompatibleMethodOverride]
+        if env.device_task:
+            from .device_command import DeviceCommand
+
+            return DeviceCommand(self, env)
         return Go2ArmManipLocoCommand(self, env)
 
 
@@ -344,35 +476,36 @@ class Go2ArmManipLocoCommand(CommandTerm):
         cfg_task = _task_cfg(env)
         self._task_cfg = cfg_task
         n = env.num_envs
-        dtype = get_global_dtype()
+        dtype = np.float32
         self.vel_command_b = np.zeros((n, 3), dtype=dtype)
         has_gait_phase = cfg_task.command_config.enable_gait_phase
         self.phase = np.zeros(n, dtype=np.float32) if has_gait_phase else None
         self.pitch_roll = np.zeros((n, 2), dtype=dtype)
         self.plan_raw = np.zeros_like(self.pitch_roll)
         self.previous_plan_raw = np.zeros_like(self.pitch_roll)
+        self._tcp_view = None
         self.yaw_frame = cfg_task.wbc_switch.world_model_control
         if self.yaw_frame:
             import mujoco
 
             model = mujoco.MjModel.from_xml_path(str(cfg_task.scene.model_file))
-            robot = env.scene["robot"]
             mount = model.body(cfg_task.asset.arm_mount_name)
             self.ground_height = float(model.geom(cfg_task.asset.ground).pos[2])
             self.reference_height = (
-                self.ground_height + float(robot.data.default_root_state[0, 2]) + float(mount.pos[2])
+                self.ground_height + float(env.robot_state.default_root_state[0, 2]) + float(mount.pos[2])
             )
-            self._robot_data = robot.data
-            if cfg_task.asset.wheel_joint_names:
+            self._robot_data = env.robot_state
+            if cfg_task.asset.wheel_joint_names or env.backend.backend_type != "mujoco":
                 site = model.site(cfg_task.asset.ee_site_name)
                 body = model.body(int(model.site_bodyid[site.id]))
-                self._tcp_body_ids = env._backend.get_body_ids((body.name,))
-                self._tcp_rows = np.arange(n, dtype=np.intp)
+                self._tcp_view = env.bind_task_sensors(
+                    (f"track_pos_w_{body.name}", f"track_quat_w_{body.name}")
+                )
                 self._tcp_offset = np.broadcast_to(site.pos.astype(dtype), (n, 3))
                 self._tcp_rotation = np.broadcast_to(site.quat.astype(dtype), (n, 4))
             else:
-                self._tcp_pos_view = env.scene.bind_sensor_data((cfg_task.sensor.ee_local_pos,))
-                self._tcp_quat_view = env.scene.bind_sensor_data((cfg_task.sensor.ee_local_quat,))
+                self._tcp_pos_view = env.bind_task_sensors((cfg_task.sensor.ee_local_pos,))
+                self._tcp_quat_view = env.bind_task_sensors((cfg_task.sensor.ee_local_quat,))
 
         self.feet_phase = np.zeros(
             (n, len(cfg_task.sensor.feet_force) if has_gait_phase else 0), dtype=np.float32
@@ -393,20 +526,16 @@ class Go2ArmManipLocoCommand(CommandTerm):
         self._episode_steps = np.zeros(n, dtype=np.int32)
         self._expansion_count = 0
         self._ctrl_dt = float(env.step_dt)
-        self._metrics = {
-            "tracking_lin_vel": np.zeros(n, dtype=np.float32),
-            "episode_steps": np.zeros(n, dtype=np.float32),
-        }
-        self._resetting_ids: np.ndarray | None = None
+        self._resetting = False
         self._pending_ee_reset = np.zeros(n, dtype=bool)
         self._hold_velocity_command = False
         self._hold_ee_command = False
-        self._goal_view = env.scene.bind_sensor_data(("armbasepoint_world_pos",))
-        self._goal_quat_view = env.scene.bind_sensor_data(("armbasepoint_world_quat",))
+        self._goal_view = env.bind_task_sensors(("armbasepoint_world_pos",))
+        self._goal_quat_view = env.bind_task_sensors(("armbasepoint_world_quat",))
 
     @property
-    def command(self) -> np.ndarray:
-        return self.vel_command_b
+    def command(self) -> torch.Tensor:
+        return torch.as_tensor(self.vel_command_b, device=self._rng.device)
 
     def enable_velocity_hold(self) -> None:
         self._hold_velocity_command = True
@@ -416,9 +545,9 @@ class Go2ArmManipLocoCommand(CommandTerm):
         self._write_default_orientation(np.arange(self.num_envs, dtype=np.int32))
 
     def set_velocity_command(self, command: np.ndarray) -> None:
-        value = np.asarray(command, dtype=get_global_dtype()).reshape(3)
-        low = np.asarray(self._task_cfg.command_config.vel_limit[0], dtype=get_global_dtype())
-        high = np.asarray(self._task_cfg.command_config.vel_limit[1], dtype=get_global_dtype())
+        value = np.asarray(command, dtype=np.float32).reshape(3)
+        low = np.asarray(self._task_cfg.command_config.vel_limit[0], dtype=np.float32)
+        high = np.asarray(self._task_cfg.command_config.vel_limit[1], dtype=np.float32)
         self.vel_command_b[:] = np.clip(value, low, high)
 
     def set_ee_goal_cart(self, cart: np.ndarray) -> None:
@@ -426,7 +555,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
 
     def set_ee_goal_quat(self, quat: np.ndarray) -> None:
         """Set the held tool orientation in the task frame, using wxyz order."""
-        value = np.asarray(quat, dtype=get_global_dtype()).reshape(4)
+        value = np.asarray(quat, dtype=np.float32).reshape(4)
         value = value / np.linalg.norm(value)
         matrix = np_matrix_from_quat(value)
         self.ee_goal_orn_quat[:] = value
@@ -436,10 +565,8 @@ class Go2ArmManipLocoCommand(CommandTerm):
             np.arctan2(matrix[1, 0], matrix[0, 0]),
         )
 
-    def reset(self, env_ids: np.ndarray | slice | None) -> dict[str, float]:
-        ids = env_ids if isinstance(env_ids, np.ndarray) else np.arange(self.num_envs)
-        if not isinstance(ids, np.ndarray):  # narrows for type checkers
-            raise TypeError("Command reset IDs must be an ndarray")
+    def reset(self, env_ids: torch.Tensor | None = None, *, publish_metrics: bool = True) -> dict[str, float]:
+        ids = np.arange(self.num_envs) if env_ids is None else env_ids.cpu().numpy()
         # The reference resets gait_indices per episode before sampling a new
         # command, including episodes that start with a standing command.
         if self.phase is not None:
@@ -447,11 +574,11 @@ class Go2ArmManipLocoCommand(CommandTerm):
         self.plan_raw[ids] = 0.0
         self.previous_plan_raw[ids] = 0.0
         self.pitch_roll[ids] = 0.0
-        self._resetting_ids = ids.copy()
+        self._resetting = True
         try:
-            result = super().reset(ids)
+            result = super().reset(env_ids, publish_metrics=publish_metrics)
         finally:
-            self._resetting_ids = None
+            self._resetting = False
         # Update the curriculum from the finished episode after the reset
         # resample (legacy reset-plan ordering: the fresh commands still use
         # the pre-expansion range), then clear the episode accumulators.
@@ -473,7 +600,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
         velocity tracking is never trained.
         """
         curriculum = self._task_cfg.curriculum_config
-        if not curriculum.enable:
+        if not curriculum.enable or env_ids.size == 0:
             return
         ep_steps = np.maximum(self._episode_steps[env_ids], 1)
         mean_per_step = float(np.mean(self._episode_tracking_sum[env_ids] / ep_steps))
@@ -494,41 +621,48 @@ class Go2ArmManipLocoCommand(CommandTerm):
                 f"(expansion #{self._expansion_count}, batch mean {mean_per_step:.3f})"
             )
 
-    def _update_metrics(self, env_ids: np.ndarray | None = None) -> None:
-        del env_ids
+    def _update_metrics(self) -> None:
+        pass
+
+    def _sample_uniform(self, low, high, size):
+        if isinstance(low, np.ndarray):
+            low, high = torch.from_numpy(low), torch.from_numpy(high)
+        return self._env.rng.uniform(low, high, size).cpu().numpy()
 
     def _sample_velocity(self, env_ids: np.ndarray) -> None:
         cfg = self._task_cfg.command_config
         count = len(env_ids)
-        low = np.asarray(cfg.vel_limit[0], dtype=get_global_dtype())
-        high = np.asarray(cfg.vel_limit[1], dtype=get_global_dtype())
-        commands = self._env.rng.uniform(low, high, size=(count, 3)).astype(get_global_dtype())
+        low = np.asarray(cfg.vel_limit[0], dtype=np.float32)
+        high = np.asarray(cfg.vel_limit[1], dtype=np.float32)
+        commands = self._sample_uniform(low, high, size=(count, 3)).astype(np.float32)
         pure_forward = getattr(cfg, "pure_x_command_prob", 0.0)
         if pure_forward:
-            commands[self._env.rng.random(count) < pure_forward, 1:] = 0.0
+            commands[self._env.rng.random(count).cpu().numpy() < pure_forward, 1:] = 0.0
         commands[~self._command_is_moving(commands)] = 0.0
         prob = float(cfg.zero_command_prob)
         if prob > 0.0:
-            zero = self._env.rng.random(count) < prob
+            zero = self._env.rng.random(count).cpu().numpy() < prob
             commands[zero] = 0.0
         self.vel_command_b[env_ids] = commands
 
-    def _resample_command(self, env_ids: np.ndarray) -> None:
+    def _resample_command(self, reset_mask: torch.Tensor) -> None:
+        env_ids = np.flatnonzero(reset_mask.cpu().numpy())
+        if not env_ids.size:
+            return
         if not self._hold_velocity_command:
             self._sample_velocity(env_ids)
             if self.yaw_frame and self._task_cfg.arm_stage.freeze_arm_joints:
-                self.pitch_roll[env_ids] = self._env.rng.uniform(-0.4, 0.4, (len(env_ids), 2))
-        resetting = self._resetting_ids
-        if resetting is not None and np.array_equal(env_ids, resetting):
+                self.pitch_roll[env_ids] = self._sample_uniform(-0.4, 0.4, (len(env_ids), 2))
+        if self._resetting:
             self._reset_ee_goals(env_ids)
         self._write_feet_phase(env_ids)
 
     def _write_ee_goal_cart(self, cart: np.ndarray) -> bool:
         clipped = clip_ee_goal_cart(cart, self._task_cfg.goal_ee)
-        point = np.asarray(clipped, dtype=get_global_dtype()).reshape(3)
+        point = np.asarray(clipped, dtype=np.float32).reshape(3)
         cfg = self._task_cfg.goal_ee
-        upper = np.asarray(cfg.collision_upper_limits, dtype=get_global_dtype())
-        lower = np.asarray(cfg.collision_lower_limits, dtype=get_global_dtype())
+        upper = np.asarray(cfg.collision_upper_limits, dtype=np.float32)
+        lower = np.asarray(cfg.collision_lower_limits, dtype=np.float32)
         if (np.all(point < upper) and np.all(point > lower)) or point[2] < self._ee_underground_limit():
             return False
         self.curr_ee_goal_cart[:] = point
@@ -553,14 +687,11 @@ class Go2ArmManipLocoCommand(CommandTerm):
             self.ee_goal_orn_euler[env_ids, 1],
             self.ee_goal_orn_euler[env_ids, 2],
         )
-        self.ee_goal_orn_quat[env_ids] = np.asarray(quat, dtype=get_global_dtype())
+        self.ee_goal_orn_quat[env_ids] = np.asarray(quat, dtype=np.float32)
 
-    def _update_command(self, env_ids: np.ndarray | None) -> None:
-        # Base calls this after both episode and mid-episode resampling.  Mid-episode
-        # calls are full-batch and therefore advance the phase/trajectory; reset
-        # calls scope only reset rows and leave their newly sampled phase at zero.
-        if env_ids is not None:
-            return
+    def _update_command(self) -> None:
+        # Step updates advance the phase and trajectory. Reset initializes the
+        # selected rows in _resample_command without advancing their clocks.
         cfg = self._task_cfg
         # RoboDuet advances gait_indices even for zero velocity commands;
         # only clock_inputs shown to the policy are frozen at phase 0.25.
@@ -574,6 +705,13 @@ class Go2ArmManipLocoCommand(CommandTerm):
         self._update_ee_trajectory()
         self._episode_steps += 1
         self._log_command_state()
+
+    def refresh_reset(self, reset_mask: torch.Tensor) -> None:
+        # The reset call already initialized all selected rows and their clocks.
+        del reset_mask
+
+    def post_compute_reset(self) -> None:
+        self.post_compute()
 
     def _log_command_state(self) -> None:
         """Publish the live velocity range so curriculum progress is observable."""
@@ -609,25 +747,25 @@ class Go2ArmManipLocoCommand(CommandTerm):
         self.pitch_roll[:] = command
 
     def ee_yaw_pose(self) -> tuple[np.ndarray, np.ndarray]:
-        backend = self._env._backend
-        if self._task_cfg.asset.wheel_joint_names:
-            # UniSim refreshes tracked bodies to the integrated qpos. Authored
-            # site sensors still represent the start of the final substep.
-            positions, rotations = backend.get_body_pose_w_rows(self._tcp_rows, self._tcp_body_ids)
-            body_quat = rotations[:, 0]
-            offset = positions[:, 0] + np_quat_apply_batched(body_quat, self._tcp_offset)
-            tcp_quat = np_quat_mul_batched(body_quat, self._tcp_rotation)
+        if self._tcp_view is not None:
+            # Reconstruct the exact TCP from the integrated parent body and
+            # authored site transform. This also avoids differences in
+            # relative-site sensor evaluation between MuJoCo and MJWarp.
+            tcp = self._tcp_view.read()
+            body_quat = tcp[:, 3:]
+            offset = tcp[:, :3] + np_quat_apply(body_quat, self._tcp_offset)
+            tcp_quat = np_quat_mul(body_quat, self._tcp_rotation)
         else:
             mount_quat = self._goal_quat_view.read()
             local_quat = self._tcp_quat_view.read()
-            offset = self._goal_view.read() + np_quat_apply_batched(mount_quat, self._tcp_pos_view.read())
-            tcp_quat = np_quat_mul_batched(mount_quat, local_quat)
+            offset = self._goal_view.read() + np_quat_apply(mount_quat, self._tcp_pos_view.read())
+            tcp_quat = np_quat_mul(mount_quat, local_quat)
         offset[:, :2] -= self._robot_data.root_link_pos_w[:, :2]
         offset[:, 2] -= self.reference_height
-        inv_heading = np_quat_conjugate_batched(np_yaw_quat(self._robot_data.root_link_quat_w))
+        inv_heading = np_quat_conjugate(np_yaw_quat(self._robot_data.root_link_quat_w))
         return (
-            np_quat_apply_batched(inv_heading, offset),
-            np_quat_mul_batched(inv_heading, tcp_quat),
+            np_quat_apply(inv_heading, offset),
+            np_quat_mul(inv_heading, tcp_quat),
         )
 
     def post_compute(self) -> None:
@@ -649,11 +787,11 @@ class Go2ArmManipLocoCommand(CommandTerm):
             self.curr_ee_goal_world[:, 0] = self._robot_data.root_link_pos_w[:, 0] + np.cos(yaw) * x - np.sin(yaw) * y
             self.curr_ee_goal_world[:, 1] = self._robot_data.root_link_pos_w[:, 1] + np.sin(yaw) * x + np.cos(yaw) * y
             self.curr_ee_goal_world[:, 2] = self.reference_height + z
-            self.ee_goal_quat_world[:] = np_quat_mul_batched(
+            self.ee_goal_quat_world[:] = np_quat_mul(
                 np_yaw_quat(self._robot_data.root_link_quat_w), self.ee_goal_orn_quat
             )
             return
-        pos = np.asarray(self._goal_view.read(), dtype=get_global_dtype())
+        pos = np.asarray(self._goal_view.read(), dtype=np.float32)
         quat = self._goal_quat_view.read()
         rotation = np_matrix_from_quat(quat)
         self.curr_ee_goal_world[:] = pos + np.einsum("nij,nj->ni", rotation, self.curr_ee_goal_cart)
@@ -682,7 +820,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
     def desired_contact(self, kappa: float) -> np.ndarray:
         if self._task_cfg.wbc_switch.use_unified_observation:
             return _wbc2p_desired_contact(self.feet_phase, self.vel_command_b, kappa)
-        return (self.feet_phase < 0.6).astype(get_global_dtype())
+        return (self.feet_phase < 0.6).astype(np.float32)
 
     def _write_feet_phase(self, env_ids: np.ndarray | slice) -> None:
         if self.phase is None:
@@ -698,8 +836,8 @@ class Go2ArmManipLocoCommand(CommandTerm):
     def _sample_timing(self, env_ids: np.ndarray) -> None:
         cfg = self._task_cfg.goal_ee
         count = len(env_ids)
-        traj = self._env.rng.uniform(*cfg.traj_time_range, size=count)
-        hold = self._env.rng.uniform(*cfg.hold_time_range, size=count)
+        traj = self._sample_uniform(*cfg.traj_time_range, size=count)
+        hold = self._sample_uniform(*cfg.hold_time_range, size=count)
         self._traj_steps[env_ids] = np.maximum(1, np.round(traj / self._ctrl_dt).astype(np.int32))
         self._traj_total_steps[env_ids] = self._traj_steps[env_ids] + np.maximum(
             0, np.round(hold / self._ctrl_dt).astype(np.int32)
@@ -712,26 +850,26 @@ class Go2ArmManipLocoCommand(CommandTerm):
     def _collision_unsafe(self, starts: np.ndarray, goals: np.ndarray) -> np.ndarray:
         cfg = self._task_cfg.goal_ee
         count = max(2, cfg.num_collision_check_samples)
-        fraction = np.linspace(0.0, 1.0, count, dtype=get_global_dtype())
+        fraction = np.linspace(0.0, 1.0, count, dtype=np.float32)
         path = starts[:, None, :] + (goals - starts)[:, None, :] * fraction[None, :, None]
         cartesian = _sphere2cart(path.reshape(-1, 3)).reshape(len(starts), count, 3)
-        upper = np.asarray(cfg.collision_upper_limits, dtype=get_global_dtype())
-        lower = np.asarray(cfg.collision_lower_limits, dtype=get_global_dtype())
+        upper = np.asarray(cfg.collision_upper_limits, dtype=np.float32)
+        lower = np.asarray(cfg.collision_lower_limits, dtype=np.float32)
         inside = np.all(cartesian < upper, axis=2) & np.all(cartesian > lower, axis=2)
         underground = np.any(cartesian[:, :, 2] < self._ee_underground_limit(), axis=1)
         return np.any(inside, axis=1) | underground
 
     def _sample_goal_spheres(self, env_ids: np.ndarray, starts: np.ndarray) -> None:
         cfg = self._task_cfg.goal_ee
-        dtype = get_global_dtype()
+        dtype = np.float32
         candidates = np.broadcast_to(starts, (len(env_ids), 3)).copy()
         remaining = np.arange(len(env_ids), dtype=np.int32)
         for _ in range(max(1, cfg.num_resample_attempts)):
             samples = np.column_stack(
                 [
-                    self._env.rng.uniform(*cfg.sphere_l_range, size=len(remaining)),
-                    self._env.rng.uniform(*cfg.sphere_phi_range, size=len(remaining)),
-                    self._env.rng.uniform(*cfg.sphere_theta_range, size=len(remaining)),
+                    self._sample_uniform(*cfg.sphere_l_range, size=len(remaining)),
+                    self._sample_uniform(*cfg.sphere_phi_range, size=len(remaining)),
+                    self._sample_uniform(*cfg.sphere_theta_range, size=len(remaining)),
                 ]
             ).astype(dtype)
             candidates[remaining] = samples
@@ -746,17 +884,17 @@ class Go2ArmManipLocoCommand(CommandTerm):
     def _sample_goal_orientation(self, env_ids: np.ndarray, *, is_init: bool) -> None:
         cfg = self._task_cfg.goal_ee
         count = len(env_ids)
-        base_roll = np.full(count, cfg.default_orn_roll, dtype=get_global_dtype())
-        pitch = np.full(count, cfg.arm_induced_pitch, dtype=get_global_dtype())
-        yaw = np.zeros(count, dtype=get_global_dtype())
+        base_roll = np.full(count, cfg.default_orn_roll, dtype=np.float32)
+        pitch = np.full(count, cfg.arm_induced_pitch, dtype=np.float32)
+        yaw = np.zeros(count, dtype=np.float32)
         if is_init:
-            roll_delta = self._env.rng.uniform(*cfg.delta_orn_r, size=count)
-            pitch_delta = self._env.rng.uniform(*cfg.delta_orn_p, size=count)
-            yaw_delta = self._env.rng.uniform(*cfg.delta_orn_y, size=count)
+            roll_delta = self._sample_uniform(*cfg.delta_orn_r, size=count)
+            pitch_delta = self._sample_uniform(*cfg.delta_orn_p, size=count)
+            yaw_delta = self._sample_uniform(*cfg.delta_orn_y, size=count)
         else:
-            roll_delta = self._env.rng.uniform(*cfg.delta_orn_r, size=count)
-            pitch_delta = self._env.rng.uniform(*cfg.delta_orn_p, size=count)
-            yaw_delta = self._env.rng.uniform(*cfg.delta_orn_y, size=count)
+            roll_delta = self._sample_uniform(*cfg.delta_orn_r, size=count)
+            pitch_delta = self._sample_uniform(*cfg.delta_orn_p, size=count)
+            yaw_delta = self._sample_uniform(*cfg.delta_orn_y, size=count)
         self.ee_goal_orn_euler[env_ids, 0] = base_roll + roll_delta
         self.ee_goal_orn_euler[env_ids, 1] = pitch + pitch_delta
         self.ee_goal_orn_euler[env_ids, 2] = yaw + yaw_delta
@@ -765,7 +903,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
             self.ee_goal_orn_euler[env_ids, 1],
             self.ee_goal_orn_euler[env_ids, 2],
         )
-        self.ee_goal_orn_quat[env_ids] = np.asarray(quat, dtype=get_global_dtype())
+        self.ee_goal_orn_quat[env_ids] = np.asarray(quat, dtype=np.float32)
 
     def _reset_ee_goals(self, env_ids: np.ndarray) -> None:
         cfg = self._task_cfg
@@ -776,7 +914,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
             initial = position[env_ids].copy()
         else:
             initial = np.broadcast_to(
-                np.asarray(cfg.goal_ee.init_ee_cart, dtype=get_global_dtype()),
+                np.asarray(cfg.goal_ee.init_ee_cart, dtype=np.float32),
                 (len(env_ids), 3),
             ).copy()
         if self._hold_ee_command:
@@ -792,7 +930,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
             self._write_default_orientation(env_ids)
             return
         if stage.disable_ee_goal_trajectory:
-            fixed = np.asarray(stage.fixed_ee_goal_cart, dtype=get_global_dtype())[None, :]
+            fixed = np.asarray(stage.fixed_ee_goal_cart, dtype=np.float32)[None, :]
             if self.yaw_frame:
                 fixed = _cart2sphere(initial)
             self._ee_start_sphere[env_ids] = fixed
@@ -826,7 +964,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
                 self.curr_ee_goal_sphere[:] = self._ee_start_sphere
                 self.curr_ee_goal_cart[:] = _sphere2cart(self._ee_start_sphere)
                 return
-            fixed = np.asarray(stage.fixed_ee_goal_cart, dtype=get_global_dtype())[None, :]
+            fixed = np.asarray(stage.fixed_ee_goal_cart, dtype=np.float32)[None, :]
             self.curr_ee_goal_cart[:] = fixed
             self.curr_ee_goal_sphere[:] = _cart2sphere(fixed)
         else:
@@ -841,7 +979,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
                 self._sample_timing(expired)
                 self._arm_goal_timer[expired] = 0
             fraction = np.clip(self._arm_goal_timer / self._traj_steps, 0.0, 1.0).astype(
-                get_global_dtype()
+                np.float32
             )[:, None]
             self.curr_ee_goal_sphere[:] = (
                 self._ee_start_sphere + (self._ee_goal_sphere - self._ee_start_sphere) * fraction
@@ -860,29 +998,28 @@ class Go2ArmObservation(ManagerTermBase):
             self._task_cfg.sensor.ee_local_pos,
             self._task_cfg.sensor.ee_local_quat,
         )
-        self._views = env.scene.bind_sensor_data(names)
+        self._views = env.bind_task_sensors(names)
         if self._views.dimensions != (3, 3, 3, 3, 4):
             raise ValueError(f"Unexpected Go2Arm sensor dimensions: {self._views.dimensions}")
-        self._entity: Entity = env.scene["robot"]
 
-    def __call__(self, env: "ManagerBasedRlEnv", actor: bool) -> np.ndarray:
+    def __call__(self, env: "ManagerBasedRlEnv", actor: bool) -> torch.Tensor:
         del env
         raw = self._raw_observation(actor)
         use_unified = bool(getattr(self._task_cfg.wbc_switch, "use_unified_observation", False))
         if actor and use_unified:
-            return raw
-        return raw[:, 3:] if actor else raw
+            return torch.as_tensor(raw, device=self._env.device)
+        return torch.as_tensor(raw[:, 3:] if actor else raw, device=self._env.device)
 
     def _raw_observation(self, actor: bool) -> np.ndarray:
         cfg = self._task_cfg
-        sensors = np.asarray(self._views.read(), dtype=get_global_dtype())
+        sensors = np.asarray(self._views.read(), dtype=np.float32)
         linvel = sensors[:, 0:3]
         gyro = sensors[:, 3:6]
         gravity = sensors[:, 6:9]
         ee_pos = sensors[:, 9:12]
         ee_quat = sensors[:, 12:16]
-        joint_pos = self._entity.data.joint_pos - self._entity.data.default_joint_pos
-        joint_vel = self._entity.data.joint_vel
+        joint_pos = self._env.robot_state.joint_pos - self._env.robot_state.default_joint_pos
+        joint_vel = self._env.robot_state.joint_vel
         command = _command(self._env)
         if actor:
             noise = cfg.noise_config
@@ -891,7 +1028,7 @@ class Go2ArmObservation(ManagerTermBase):
 
                 def add(value: np.ndarray, scale: float) -> np.ndarray:
                     sample = self._env.rng.uniform(-1.0, 1.0, value.shape)
-                    return value + sample.astype(get_global_dtype()) * level * scale
+                    return value + sample.cpu().numpy().astype(np.float32) * level * scale
 
                 linvel = add(linvel, noise.scale_linvel)
                 gyro = add(gyro, noise.scale_gyro)
@@ -914,10 +1051,10 @@ class Go2ArmObservation(ManagerTermBase):
                     ee_pos,
                     goal,
                     ee_pos - goal,
-                    self._env.action_manager.action,
+                    self._env.action_manager.action.cpu().numpy(),
                 ],
                 axis=1,
-                dtype=get_global_dtype(),
+                dtype=np.float32,
             )
         # Reference VelocityTrackingEasyEnv.compute_observations() builds the
         # unified 63-D frame in this order.  The clock is the four foot-wise
@@ -942,15 +1079,15 @@ class Go2ArmObservation(ManagerTermBase):
             [
                 joint_pos,
                 joint_vel[:, :12] * 0.05,
-                self._env.action_manager.action,
-                command.vel_command_b * np.array([2.0, 2.0, 0.25], dtype=get_global_dtype()),
+                self._env.action_manager.action.cpu().numpy(),
+                command.vel_command_b * np.array([2.0, 2.0, 0.25], dtype=np.float32),
                 arm_goal,
                 roll,
                 pitch,
                 clock,
             ],
             axis=1,
-            dtype=get_global_dtype(),
+            dtype=np.float32,
         )
         if actor:
             return base
@@ -961,14 +1098,14 @@ class Go2ArmObservation(ManagerTermBase):
             ee_pos, ee_quat = command.ee_yaw_pose()
         privileged = np.concatenate(
             [
-                np.zeros((ee_pos.shape[0], 2), dtype=get_global_dtype()),
+                np.zeros((ee_pos.shape[0], 2), dtype=np.float32),
                 _cart2sphere(ee_pos),
                 ee_quat,
             ],
             axis=1,
-            dtype=get_global_dtype(),
+            dtype=np.float32,
         )
-        return np.concatenate([base, privileged], axis=1, dtype=get_global_dtype())
+        return np.concatenate([base, privileged], axis=1, dtype=np.float32)
 
 
 class ManipLocoReward(ManagerTermBase):
@@ -978,6 +1115,8 @@ class ManipLocoReward(ManagerTermBase):
         super().__init__(env)
         self._name = str(cfg.params["name"])
         self._task_cfg = _task_cfg(env)
+        if env.device_task:
+            return
         self._arm = slice(-6, None)
         # Go2 actuator legs are FL, FR, RL, RR. L1-W uses FL, FR, RR, RL.
         self._mirror_rear_right, self._mirror_rear_left = (
@@ -1003,7 +1142,7 @@ class ManipLocoReward(ManagerTermBase):
             *_ARM_TOUCH_SENSORS,
             *(name for group in self._leg_collision_groups for name in group),
         ]
-        self._views = env.scene.bind_sensor_data(tuple(sensor_names))
+        self._views = env.bind_task_sensors(tuple(sensor_names))
         # Slice by the bound view's per-sensor widths. Foot-contact and arm-touch
         # sensors are 1-wide in the MJCF; fixed 3-wide offsets would silently
         # repoint the gait/contact rewards at neighbouring channels.
@@ -1020,48 +1159,48 @@ class ManipLocoReward(ManagerTermBase):
                     f"Go2Arm reward expects a 3-wide foot position sensor '{name}', "
                     f"got width {width}"
                 )
-        self._ee_view = env.scene.bind_sensor_data((self._task_cfg.sensor.ee_local_pos,))
-        self._ee_quat_view = env.scene.bind_sensor_data((self._task_cfg.sensor.ee_local_quat,))
-        self._ee_relative_view = env.scene.bind_sensor_data(
+        self._ee_view = env.bind_task_sensors((self._task_cfg.sensor.ee_local_pos,))
+        self._ee_quat_view = env.bind_task_sensors((self._task_cfg.sensor.ee_local_quat,))
+        self._ee_relative_view = env.bind_task_sensors(
             (self._task_cfg.sensor.ee_relative_pos,)
         )
         self._entity: Entity = env.scene["robot"]
         self._torque_view = None
         # The reward manager skips zero-weight terms, including effort terms.
         if self._name in {"torques", "energy", "loco_energy", "arm_energy"} and float(cfg.weight) != 0.0:
-            self._torque_view = env.scene.bind_sensor_data(
+            self._torque_view = env.bind_task_sensors(
                 tuple(f"{joint_name}_torque" for joint_name in self._entity.joint_names)
             )
             if self._torque_view.dimensions != (1,) * len(self._entity.joint_names):
                 raise ValueError("Unexpected Go2Arm actuator-force sensor dimensions")
-        self._previous_joint_vel = np.array(self._entity.data.joint_vel, copy=True)
+        self._previous_joint_vel = np.array(self._env.robot_state.joint_vel, copy=True)
         self._last_acceleration = np.zeros_like(self._previous_joint_vel)
         self._last_contacts = np.zeros((env.num_envs, len(self._feet_force_names)), dtype=bool)
 
     def reset(self, env_ids: np.ndarray | slice | None) -> None:
         """Restart finite-difference acceleration after the selected envs reset."""
-        current = np.asarray(self._entity.data.joint_vel)
+        if self._env.device_task:
+            return
+        current = self._env.robot_state.joint_vel
+        if isinstance(env_ids, torch.Tensor):
+            env_ids = env_ids.cpu().numpy()
         if env_ids is None:
             env_ids = slice(None)
         self._previous_joint_vel[env_ids] = current[env_ids]
         self._last_contacts[env_ids] = False
 
     def _wm_reward(self, env, command, name, cfg):
-        if name not in {
-            "orientation_control", "orientation_heuristic", "arm_manip_commands_tracking_combine",
-            "arm_control_limits", "arm_control_smoothness_1", "arm_dof_acc",
-            "object_distance", "object_distance_l2",
-        }:
+        if name not in _YAW_FRAME_REWARDS:
             return None
         if name in {"orientation_control", "orientation_heuristic"}:
             # Row Z of the body-to-world rotation is world up in body axes.
-            up = np_matrix_from_quat(self._entity.data.root_link_quat_w)[:, 2]
+            up = np_matrix_from_quat(self._env.robot_state.root_link_quat_w)[:, 2]
             if name == "orientation_control":
                 pitch, roll = command.pitch_roll.T
                 desired_xy = np.column_stack((np.sin(pitch) * np.cos(roll), -np.sin(roll)))
                 return np.square(up[:, :2] - desired_xy).sum(-1)
             pitch = np.arctan2(-up[:, 0], np.hypot(up[:, 1], up[:, 2]))
-            dz = command.curr_ee_goal_cart[:, 2] + command.reference_height - self._entity.data.root_link_pos_w[:, 2]
+            dz = command.curr_ee_goal_cart[:, 2] + command.reference_height - self._env.robot_state.root_link_pos_w[:, 2]
             return np.where(dz < -.1, (pitch - .4) ** 2, np.where(dz > .4, (pitch + .3) ** 2, 0.))
         if name == "arm_control_limits":
             return np.maximum(np.abs(command.plan_raw) - .4, 0.).sum(axis=-1)
@@ -1069,7 +1208,7 @@ class ManipLocoReward(ManagerTermBase):
             return (np.square(command.plan_raw - command.previous_plan_raw) *
                     (command.previous_plan_raw != 0)).sum(axis=-1)
         if name == "arm_dof_acc":
-            vel = self._entity.data.joint_vel
+            vel = self._env.robot_state.joint_vel
             acc = (vel[:, self._arm] - self._previous_joint_vel[:, self._arm]) / env.step_dt
             self._previous_joint_vel[:] = vel
             return np.square(acc).sum(axis=-1)
@@ -1095,19 +1234,23 @@ class ManipLocoReward(ManagerTermBase):
             raise RuntimeError("Go2Arm torque sensors were not initialized")
         return np.asarray(self._torque_view.read())
 
-    def __call__(self, env: "ManagerBasedRlEnv", name: str | None = None) -> np.ndarray:
+    tensor_state_entity = "robot"
+
+    def __call__(self, env: "ManagerBasedRlEnv", name: str | None = None) -> torch.Tensor:
         if name is not None and name != self._name:
             raise ValueError("Go2Arm reward term was bound to another reward name")
+        if env.device_task:
+            return env._device_reward_values[self._name]
         cfg = self._task_cfg.reward_parameters
         command = _command(env)
         if command.yaw_frame:
             revised = self._wm_reward(env, command, name, cfg)
             if revised is not None:
-                revised = np.asarray(revised, dtype=get_global_dtype())
+                revised = np.asarray(revised, dtype=np.float32)
                 if not np.isfinite(revised).all():
                     raise FloatingPointError(f"2PWBC reward '{name}' produced NaN/Inf")
-                return revised
-        sensors = np.asarray(self._views.read(), dtype=get_global_dtype())
+                return torch.as_tensor(revised, device=env.device)
+        sensors = np.asarray(self._views.read(), dtype=np.float32)
         linvel = sensors[:, self._slices[self._task_cfg.sensor.local_linvel]]
         gyro = sensors[:, self._slices[self._task_cfg.sensor.gyro]]
         gravity = sensors[:, self._slices[_UPVECTOR_SENSOR]]
@@ -1121,13 +1264,13 @@ class ManipLocoReward(ManagerTermBase):
             [sensors[:, self._slices[name]] for name in self._feet_vel_names], axis=1
         )
         contacts = np.stack([sensors[:, self._slices[name]] for name in _ARM_TOUCH_SENSORS], axis=1)
-        ee_pos = np.asarray(self._ee_view.read(), dtype=get_global_dtype())
-        ee_relative_pos = np.asarray(self._ee_relative_view.read(), dtype=get_global_dtype())
-        joint_pos = self._entity.data.joint_pos
-        joint_vel = self._entity.data.joint_vel
-        base_height = self._entity.data.root_link_pos_w[:, 2]
+        ee_pos = np.asarray(self._ee_view.read(), dtype=np.float32)
+        ee_relative_pos = np.asarray(self._ee_relative_view.read(), dtype=np.float32)
+        joint_pos = self._env.robot_state.joint_pos
+        joint_vel = self._env.robot_state.joint_vel
+        base_height = self._env.robot_state.root_link_pos_w[:, 2]
         cmd = command.vel_command_b
-        defaults = self._entity.data.default_joint_pos
+        defaults = self._env.robot_state.default_joint_pos
         if name == "tracking_lin_vel":
             value = np.exp(
                 -np.sum(np.square(cmd[:, :2] - linvel[:, :2]), axis=1) / cfg.tracking_sigma
@@ -1146,7 +1289,7 @@ class ManipLocoReward(ManagerTermBase):
         elif name == "similar_to_default":
             value = np.sum(np.abs(joint_pos - defaults), axis=1)
         elif name == "leg_pose":
-            weights = np.array([1.0, 1.0, 0.1] * 4, dtype=get_global_dtype())
+            weights = np.array([1.0, 1.0, 0.1] * 4, dtype=np.float32)
             value = np.sum(weights * np.square(joint_pos[:, :12] - defaults[:, :12]), axis=1)
         elif name == "mirrorup":
             error = 0.5 * (
@@ -1156,7 +1299,7 @@ class ManipLocoReward(ManagerTermBase):
             value = error * np.clip(gravity[:, 2], 0.0, 1.0)
         elif name == "dof_pos_limits":
             if self._task_cfg.wbc_switch.use_unified_observation:
-                limits = np.asarray(self._entity.data.soft_joint_pos_limits)
+                limits = np.asarray(self._env.robot_state.soft_joint_pos_limits)
                 midpoint = np.mean(limits, axis=1)
                 half_range = 0.5 * (limits[:, 1] - limits[:, 0]) * cfg.soft_dof_pos_limit
                 lower = midpoint - half_range
@@ -1177,10 +1320,10 @@ class ManipLocoReward(ManagerTermBase):
                     axis=1,
                 )
             elif not cfg.leg_dof_upper_limits or not cfg.leg_dof_lower_limits:
-                value = np.zeros(env.num_envs, dtype=get_global_dtype())
+                value = np.zeros(env.num_envs, dtype=np.float32)
             else:
-                upper = np.asarray(cfg.leg_dof_upper_limits, dtype=get_global_dtype())
-                lower = np.asarray(cfg.leg_dof_lower_limits, dtype=get_global_dtype())
+                upper = np.asarray(cfg.leg_dof_upper_limits, dtype=np.float32)
+                lower = np.asarray(cfg.leg_dof_lower_limits, dtype=np.float32)
                 margin = cfg.dof_pos_limit_margin
                 leg_pos = joint_pos[:, :12]
                 over = np.square(np.maximum(leg_pos - upper + margin, 0.0))
@@ -1190,8 +1333,8 @@ class ManipLocoReward(ManagerTermBase):
             joint_slice = slice(0, 12) if self._task_cfg.wbc_switch.use_unified_observation else slice(None)
             value = np.sum(
                 np.square(
-                    env.action_manager.action[:, joint_slice]
-                    - env.action_manager.prev_action[:, joint_slice]
+                    env.action_manager.action.cpu().numpy()[:, joint_slice]
+                    - env.action_manager.prev_action.cpu().numpy()[:, joint_slice]
                 ),
                 axis=1,
             )
@@ -1199,13 +1342,13 @@ class ManipLocoReward(ManagerTermBase):
             # Unlike position-to-default stand_still, directly discourages
             # high-frequency leg commands without locking the stance pose.
             stationary = ~command._command_is_moving(cmd)
-            delta = env.action_manager.action[:, :12] - env.action_manager.prev_action[:, :12]
-            value = stationary.astype(get_global_dtype()) * np.sum(np.square(delta), axis=1)
+            delta = env.action_manager.action.cpu().numpy()[:, :12] - env.action_manager.prev_action.cpu().numpy()[:, :12]
+            value = stationary.astype(np.float32) * np.sum(np.square(delta), axis=1)
         elif name in {"action_smoothness_1", "action_smoothness_2"}:
             action_term = env.action_manager.get_term("joint_pos")
-            current_target = action_term._unclipped_target[:, :12]
-            previous_target = action_term._previous_unclipped_target[:, :12]
-            previous_action = env.action_manager.prev_action[:, :12]
+            current_target = _host_array(action_term._unclipped_target[:, :12])
+            previous_target = _host_array(action_term._previous_unclipped_target[:, :12])
+            previous_action = env.action_manager.prev_action.cpu().numpy()[:, :12]
             if name == "action_smoothness_1":
                 delta = current_target - previous_target
                 mask = previous_action != 0.0
@@ -1213,9 +1356,9 @@ class ManipLocoReward(ManagerTermBase):
                 delta = (
                     current_target
                     - 2.0 * previous_target
-                    + action_term._last_last_unclipped_target[:, :12]
+                    + _host_array(action_term._last_last_unclipped_target[:, :12])
                 )
-                mask = (previous_action != 0.0) & (env.action_manager.prev_prev_action[:, :12] != 0.0)
+                mask = (previous_action != 0.0) & (env.action_manager.prev_prev_action.cpu().numpy()[:, :12] != 0.0)
             value = np.sum(np.square(delta) * mask, axis=1)
         elif name == "torques":
             value = np.sum(np.square(self._read_joint_torques()), axis=1)
@@ -1239,14 +1382,14 @@ class ManipLocoReward(ManagerTermBase):
         elif name == "collision":
             # The reference penalizes contacts on thigh and calf bodies,
             # counting each body once even when both calf geoms touch.
-            value = np.zeros(env.num_envs, dtype=get_global_dtype())
+            value = np.zeros(env.num_envs, dtype=np.float32)
             for thigh, *calf in self._leg_collision_groups:
                 thigh_contact = sensors[:, self._slices[thigh]][:, 0] > 0.0
                 calf_contact = np.column_stack([sensors[:, self._slices[name]] for name in calf])
-                value += thigh_contact.astype(get_global_dtype())
-                value += (calf_contact > 0).any(axis=-1).astype(get_global_dtype())
+                value += thigh_contact.astype(np.float32)
+                value += (calf_contact > 0).any(axis=-1).astype(np.float32)
         elif name == "hip_action_l2":
-            action = np.asarray(env.action_manager.action)
+            action = np.asarray(env.action_manager.action.cpu().numpy())
             value = np.sum(np.square(action[:, [0, 3, 6, 9]]), axis=1)
         elif name == "arm_manip_commands_tracking_combine":
             # Match RoboDuet's l/p/y + r/p/y tracking reward rather than
@@ -1255,11 +1398,11 @@ class ManipLocoReward(ManagerTermBase):
             # equivalent to the legacy grasper position in base coordinates.
             actual_lpy = _cart2sphere(ee_relative_pos)
             target_lpy = _cart2sphere(command.curr_ee_goal_cart)
-            lpy_range = np.asarray(cfg.manip_lpy_range, dtype=get_global_dtype())
+            lpy_range = np.asarray(cfg.manip_lpy_range, dtype=np.float32)
             lpy_error = np.sum(np.abs(actual_lpy - target_lpy) / lpy_range, axis=1)
             actual_quat = self._ee_quat_view.read()
             orn_error = np_quat_orientation_error_local(command.ee_goal_orn_quat, actual_quat)
-            rpy_range = np.asarray(cfg.manip_rpy_range, dtype=get_global_dtype())
+            rpy_range = np.asarray(cfg.manip_rpy_range, dtype=np.float32)
             rpy_error = np.sum(np.abs(orn_error) / rpy_range, axis=1)
             value = np.exp(
                 -(
@@ -1279,36 +1422,29 @@ class ManipLocoReward(ManagerTermBase):
         elif name == "arm_dof_acc":
             value = np.sum(np.square(self._last_acceleration[:, self._arm]), axis=1)
         elif name == "arm_action_rate":
-            action = np.asarray(env.action_manager.action)
-            previous = np.asarray(env.action_manager.prev_action)
+            action = np.asarray(env.action_manager.action.cpu().numpy())
+            previous = np.asarray(env.action_manager.prev_action.cpu().numpy())
             value = np.sum(np.square(previous[:, self._arm] - action[:, self._arm]), axis=1)
         elif name == "arm_action_smoothness_1":
             action_term = env.action_manager.get_term("joint_pos")
-            value = np.sum(
-                np.square(
-                    action_term._target[:, self._arm]
-                    - action_term._previous_target[:, self._arm]
-                ),
-                axis=1,
-            )
-            value *= (np.any(np.abs(action_term._previous_target[:, self._arm]) > 0.0, axis=1)).astype(
-                get_global_dtype()
-            )
+            target = _host_array(action_term._target[:, self._arm])
+            previous = _host_array(action_term._previous_target[:, self._arm])
+            value = np.square(target - previous).sum(axis=1) * (previous != 0.0).any(axis=1)
         elif name == "arm_control_smoothness_1":
             # The reference term penalizes the absent four-dimensional
             # ``plan_actions`` channel (body attitude/velocity planner). The
             # raw-joint UniLab profile has no such channel; evaluating this
             # term on arm actions would be a different reward.
-            value = np.zeros(env.num_envs, dtype=get_global_dtype())
+            value = np.zeros(env.num_envs, dtype=np.float32)
         elif name == "arm_control_limits":
             # The reference RoboDuet term constrains ``plan_actions`` (two
             # body pitch/roll planner outputs), not the six raw arm joint
             # actions.  Go2ArmManipLoco has no plan-action channel; applying
             # that penalty to joint actions is a semantic mismatch and makes
             # a Stage-2 arm head receive a spurious large reward gradient.
-            value = np.zeros(env.num_envs, dtype=get_global_dtype())
+            value = np.zeros(env.num_envs, dtype=np.float32)
         elif name == "stand_still":
-            still = (~command._command_is_moving(cmd)).astype(get_global_dtype())
+            still = (~command._command_is_moving(cmd)).astype(np.float32)
             value = still * np.sum(np.abs(joint_pos[:, :12] - defaults[:, :12]), axis=1)
         elif name == "foot_drag":
             contact = np.linalg.norm(feet_force, axis=2) < 0.5
@@ -1329,10 +1465,10 @@ class ManipLocoReward(ManagerTermBase):
             pitch, roll = command.pitch_roll.T
             severity = np.square(pitch / cfg.pitch_penalty_sigma) + np.square(roll / cfg.roll_penalty_sigma)
             value = value * (min_ratio + (1.0 - min_ratio) * np.exp(-severity))
-        value = np.asarray(value, dtype=get_global_dtype())
+        value = np.asarray(value, dtype=np.float32)
         if not np.isfinite(value).all():
             raise FloatingPointError(f"2PWBC reward '{name or self._name}' produced NaN/Inf")
-        return value
+        return torch.as_tensor(value, device=env.device)
 
     def _foot_contact_velocities(self, feet_vel, joint_vel):
         return feet_vel
@@ -1369,7 +1505,7 @@ class Go2ArmReward(ManipLocoReward):
                 desired * (1.0 - np.exp(-np.square(speed) / cfg.gait_vel_sigma)), axis=1
             ) / len(self._feet_pos_names)
         elif name == "feet_clearance_cmd_linear":
-            phase = np.asarray(command.feet_phase, dtype=get_global_dtype())
+            phase = np.asarray(command.feet_phase, dtype=np.float32)
             swing_phase = 1.0 - np.abs(1.0 - np.clip(phase * 2.0 - 1.0, 0.0, 1.0) * 2.0)
             target_height = 0.04 * swing_phase + 0.02 + self._task_cfg.asset.wheel_radius
             swing = 1.0 - command.desired_contact(cfg.kappa_gait_probs)
@@ -1377,8 +1513,8 @@ class Go2ArmReward(ManipLocoReward):
                 np.square(target_height - feet_pos[:, :, 2]) * swing, axis=1
             )
         elif name == "raibert_heuristic":
-            root = np.asarray(self._entity.data.root_link_pos_w)
-            yaw = np.asarray(self._entity.data.heading_w)
+            root = np.asarray(self._env.robot_state.root_link_pos_w)
+            yaw = np.asarray(self._env.robot_state.heading_w)
             translated = feet_pos - root[:, None, :]
             cosine = np.cos(yaw)[:, None]
             sine = np.sin(yaw)[:, None]
@@ -1408,15 +1544,17 @@ class Go2ArmReward(ManipLocoReward):
 class Go2ArmFallen(ManagerTermBase):
     def __init__(self, cfg, env: "ManagerBasedRlEnv"):
         super().__init__(env)
-        self._view = env.scene.bind_sensor_data(("upvector",))
-        self._entity: Entity = env.scene["robot"]
+        self._view = env.bind_task_sensors(("upvector",))
         self._height_limit = float(_task_cfg(env).reward_parameters.terminal_body_height)
 
-    def __call__(self, env: "ManagerBasedRlEnv") -> np.ndarray:
-        del env
-        up = np.asarray(self._view.read()[:, 2], dtype=get_global_dtype())
-        base_height = np.asarray(self._entity.data.root_link_pos_w[:, 2], dtype=get_global_dtype())
-        return (up <= 0.5) | (base_height <= self._height_limit)
+    def __call__(self, env: "ManagerBasedRlEnv") -> torch.Tensor:
+        if env.backend.backend_type in DEVICE_BACKENDS:
+            up = env.backend.get_sensor_view(_UPVECTOR_SENSOR)
+            root_pos = env.backend.get_sensor_view(env.robot_state.root.names[0])
+            return (up[:, 2] <= 0.5) | (root_pos[:, 2] <= self._height_limit)
+        up = np.asarray(self._view.read()[:, 2], dtype=np.float32)
+        base_height = np.asarray(self._env.robot_state.root_link_pos_w[:, 2], dtype=np.float32)
+        return torch.as_tensor((up <= 0.5) | (base_height <= self._height_limit), device=self._env.device)
 
 
 class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
@@ -1429,6 +1567,140 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
     correct visual oracle.
     """
 
+    _generated_scene = None
+    _reward_host_sensors = None
+    _reward_host_joints = None
+    _device_reward_values = None
+
+    def __init__(self, cfg, backend, num_envs, *, task_sensors=None):
+        self._task_sensors = task_sensors
+        super().__init__(cfg, backend, num_envs)
+
+    def task_sensor_view(self, name):
+        sensors = self._task_sensors
+        if sensors is not None and name in sensors.widths:
+            return sensors.get(name)
+        return self.backend.get_sensor_view(name, device=self.device)
+
+    @cached_property
+    def device_task(self) -> bool:
+        cfg = self.cfg
+        return (
+            self.backend.backend_type in DEVICE_BACKENDS
+            and cfg.wm_collector_observations
+            and cfg.wbc_switch.world_model_control
+            and cfg.wbc_switch.use_unified_observation
+        )
+
+    @cached_property
+    def device_rewards(self):
+        from .device_rewards import DeviceRewards
+
+        return DeviceRewards(self, _command(self))
+
+    def configure_cuda_graphs(self) -> None:
+        from legged_manipulation_unilab.algos.wbc2p.cuda_graph import CudaGraph
+
+        command = _command(self)
+        action = self.action_manager.get_term("joint_pos")
+        action.device_action_step = CudaGraph(action._process_device_actions, self.device)
+        self.collection_cuda_graphs = {
+            "action": action.device_action_step,
+            **command.configure_cuda_graphs(),
+        }
+        self.device_rewards.use_cuda_graph = True
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            if self._generated_scene is not None:
+                self._generated_scene.cleanup()
+
+    @cached_property
+    def robot_state(self) -> RobotState:
+        return RobotState(self)
+
+    def bind_task_sensors(self, names):
+        sensors = self._task_sensors
+        if sensors is not None and any(name in sensors.widths for name in names):
+            widths = tuple(
+                sensors.widths[name] if name in sensors.widths else self.task_sensor_view(name).shape[-1]
+                for name in names
+            )
+            return SensorView(
+                self.backend.backend_type, names, widths, self.num_envs,
+                lambda: torch.cat(tuple(self.task_sensor_view(name) for name in names), -1).cpu().numpy(),
+            )
+        view = self.scene.bind_sensor_data(names)
+        if self.backend.backend_type == "motrix":
+            columns = np.arange(sum(view.dimensions))
+            signs = np.ones(columns.size, dtype=np.float32)
+            offset = 0
+            for name, width in zip(names, view.dimensions, strict=True):
+                indices = columns[offset:offset + width]
+                if name in self.backend._frame_quat_sensor_names:
+                    # The native packed sensor view returns xyzw, while the
+                    # individual UniSim sensor getter already returns wxyz.
+                    indices[:] = offset + np.array((3, 0, 1, 2))
+                elif name in self.cfg.sensor.feet_force:
+                    # On the flat floor, Motrix reports the normal, tangent
+                    # and bitangent along +Z, +Y and -X, respectively.
+                    indices[:] = offset + np.array((2, 1, 0))
+                    signs[offset] = -1
+                offset += width
+            if not np.array_equal(columns, np.arange(columns.size)):
+                return replace(view, _reader=lambda: view.read()[:, columns] * signs)
+            return view
+        if self.backend.backend_type not in DEVICE_BACKENDS:
+            return view
+
+        def read():
+            # The backend's NumPy mirror can lag a device reset. Read from
+            # the current tensor phase and share host packets across rewards.
+            cache = self._reward_host_sensors
+            if cache is not None and names in cache:
+                return cache[names]
+            values = torch.cat(
+                tuple(self.task_sensor_view(name) for name in names),
+                dim=-1,
+            ).cpu().numpy()
+            if cache is not None:
+                cache[names] = values
+            return values
+
+        return replace(view, _reader=read)
+
+    def _compute_rewards(self) -> torch.Tensor:
+        if self.device_task:
+            self._device_reward_values = self.device_rewards.compute()
+            try:
+                return super()._compute_rewards()
+            finally:
+                self._device_reward_values = None
+        if self.backend.backend_type not in DEVICE_BACKENDS:
+            return super()._compute_rewards()
+        joints = self.robot_state.joints()
+        self._reward_host_joints = torch.stack(
+            (joints.joint_pos, joints.joint_vel), dim=0
+        ).cpu().numpy()
+        self._reward_host_sensors = {}
+        try:
+            return super()._compute_rewards()
+        finally:
+            self._reward_host_joints = None
+            self._reward_host_sensors = None
+
+    def reset(self, env_ids=None, *, seed=None):
+        if isinstance(env_ids, np.ndarray):
+            env_ids = torch.as_tensor(env_ids, dtype=torch.int64, device=self.device)
+        result = super().reset(env_ids, seed=seed)
+        if self._task_sensors is not None:
+            self._task_sensors.clear(env_ids)
+        if self.device_task:
+            self.device_rewards.reset(env_ids)
+        return result
+
     def init_state(self):
         """Expose the live velocity command to UniLab's interactive viewer.
 
@@ -1438,157 +1710,137 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
         keyboard writes affect the observation used by the policy immediately.
         """
         state = super().init_state()
-        state.info["commands"] = _command(self).vel_command_b
+        state.info["commands"] = _command(self).command
+        if self.device_task:
+            self.device_rewards.reset()
         return state
 
-    def step(self, actions: np.ndarray):
+    def step(self, actions: np.ndarray | torch.Tensor):
         """Attach the leg and arm reward channels to the UniLab state info."""
+        if self._task_sensors is not None:
+            self._task_sensors.pending = True
+        actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         clip = float(self._cfg.control_config.clip_actions)
         if np.isfinite(clip) and clip > 0.0:
             # Matches the reference LeggedRobot.step() normalization.clip_actions
             # contract.  The clipped tensor is what ActionManager stores in
             # action history and what action-rate rewards observe.
-            actions = np.clip(actions, -clip, clip)
+            actions = actions.clamp(-clip, clip)
         state = super().step(actions)
         manager = self.reward_manager
-        # These are hybrid-only terms in the reference RoboDuet config.  They
-        # are zero in Stage-1's pretrained reward scales and are introduced
-        # during the Stage-2 switch.  Previously they were always added to the
-        # locomotion channel, so Stage-1 learned a low crouched posture while
-        # optimizing arm/manipulation penalties that should not exist yet.
-        hybrid_terms = {
-            "arm_manip_commands_tracking_combine",
-            "hip_action_l2",
-            "orientation_heuristic",
-            "arm_collision",
-            "arm_control_smoothness_1",
-            "arm_control_limits",
-            "arm_energy",
-            "arm_dof_vel",
-            "arm_dof_acc",
-            "arm_action_rate",
-            "arm_action_smoothness_1",
-        }
-        # RoboDuet's arm reward receives every term except the two base
-        # velocity-tracking terms, matching the reference implementation.
-        arm_excluded = {"tracking_lin_vel", "tracking_ang_vel", "wheel_roll"}
-        switch = getattr(self._cfg, "wbc_switch", None)
-        start = int(getattr(switch, "start_steps", 0))
-        duration = max(1, int(getattr(switch, "duration_steps", 2400)))
-        progress = (float(self.common_step_counter) - start) / float(duration)
-        # Keep the reward-scale mix and cross-task coupling distinct.
-        # Reference GlobalSwitch uses full hybrid reward scales but caps the
-        # cross-head advantage coefficient at 0.5.
+        switch = self._cfg.wbc_switch
+        duration = max(1, int(switch.duration_steps))
+        progress = (self.common_step_counter - switch.start_steps) / duration
         frozen = bool(self._cfg.arm_stage.freeze_arm_joints)
-        # A frozen-arm run is RoboDuet Stage-1 locomotion pretraining.  The
-        # reference switches *both* the hybrid reward scales and the arm head
-        # at the stage boundary; merely setting beta=0 still leaked all
-        # manipulation penalties into the locomotion channel and produced the
-        # crouched Stage-1 checkpoints seen previously.
-        hybrid_mix = 0.0 if frozen else float(np.clip(progress, 0.0, 1.0))
-        beta = 0.5 * hybrid_mix
-        if frozen:
-            beta = 0.0
-        leg = np.zeros(self.num_envs, dtype=get_global_dtype())
-        arm = np.zeros(self.num_envs, dtype=get_global_dtype())
-        leg_positive = np.zeros(self.num_envs, dtype=get_global_dtype())
-        leg_negative = np.zeros(self.num_envs, dtype=get_global_dtype())
-        arm_positive = np.zeros(self.num_envs, dtype=get_global_dtype())
-        arm_negative = np.zeros(self.num_envs, dtype=get_global_dtype())
-        for idx, name in enumerate(manager.active_terms):
-            weighted = manager._step_reward[:, idx] * self.step_dt
-            if name == "tracking_lin_vel" and not frozen:
-                ratio = float(getattr(switch, "hybrid_tracking_lin_vel_ratio", 0.7))
-                weighted = weighted * (1.0 + hybrid_mix * (ratio - 1.0))
-            elif name == "tracking_ang_vel" and not frozen:
-                ratio = float(getattr(switch, "hybrid_tracking_ang_vel_ratio", 0.5))
-                weighted = weighted * (1.0 + hybrid_mix * (ratio - 1.0))
-            elif name in self._cfg.stage2_disabled_rewards and not frozen and switch.world_model_control:
-                weighted = weighted * (1.0 - hybrid_mix)
-            elif name == "orientation_control":
-                # WTW pretraining uses -5; the hybrid profile uses -10.
-                weighted = weighted * (0.5 + 0.5 * hybrid_mix)
-            leg_term = weighted if name not in hybrid_terms else weighted * hybrid_mix
-            leg += leg_term
-            leg_positive += np.maximum(leg_term, 0.0)
-            leg_negative += np.minimum(leg_term, 0.0)
-            if name not in arm_excluded:
-                arm_term = weighted if name not in hybrid_terms else weighted * hybrid_mix
-                arm += arm_term
-                arm_positive += np.maximum(arm_term, 0.0)
-                arm_negative += np.minimum(arm_term, 0.0)
+        mix = 0.0 if frozen else min(max(progress, 0.0), 1.0)
+        scales, arm_mask = self._channel_weights(mix, frozen)
+        weighted = manager.step_rewards * (scales * self.step_dt)
+        leg_pos = weighted.clamp_min(0).sum(-1)
+        leg_neg = weighted.clamp_max(0).sum(-1)
+        arm_values = weighted * arm_mask
+        leg, arm = weighted.sum(-1), arm_values.sum(-1)
+        metrics = {}
         reward_cfg = self._cfg.reward_parameters
-        if bool(getattr(reward_cfg, "only_positive_rewards_ji22_style", False)):
-            sigma = max(float(getattr(reward_cfg, "sigma_rew_neg", 0.02)), 1e-8)
-            # Exact legged-gym Ji22 aggregation used by RoboDuet:
-            # positive_mass * exp(negative_mass / sigma).  Applying it after
-            # the stage mix keeps the two channels numerically consistent with
-            # the reference while preserving per-term diagnostics.
-            leg = leg_positive * np.exp(np.clip(leg_negative / sigma, -80.0, 0.0))
-            arm = arm_positive * np.exp(np.clip(arm_negative / sigma, -80.0, 0.0))
-            state.info["log"]["wbc2p/leg_penalty_factor"] = float(
-                np.mean(np.exp(np.clip(leg_negative / sigma, -80.0, 0.0)))
-            )
+        if reward_cfg.only_positive_rewards_ji22_style:
+            sigma = max(float(reward_cfg.sigma_rew_neg), 1e-8)
+            penalty = (leg_neg / sigma).clamp(-80.0, 0.0).exp()
+            leg = leg_pos * penalty
+            arm_penalty = (arm_values.clamp_max(0).sum(-1) / sigma).clamp(-80.0, 0.0).exp()
+            arm = arm_values.clamp_min(0).sum(-1) * arm_penalty
+            metrics["wbc2p/leg_penalty_factor"] = penalty.mean()
         if frozen and switch.world_model_control:
-            arm.fill(0.0)
-        state.info["log"]["wbc2p/leg_positive"] = float(np.mean(leg_positive))
-        state.info["log"]["wbc2p/leg_negative"] = float(np.mean(leg_negative))
-        state.info["log"]["wbc2p/reward_raw"] = float(np.mean(state.reward))
-        state.info["log"]["wbc2p/reward_leg"] = float(np.mean(leg))
-        state.info["log"]["wbc2p/reward_arm"] = float(np.mean(arm))
-        state.info["wbc2p_reward"] = np.stack((leg, arm), axis=1)
-        action_abs = np.max(np.abs(self.action_manager.action), axis=1)
-        action_leg_abs = np.max(np.abs(self.action_manager.action[:, :12]), axis=1)
-        action_arm_abs = np.max(np.abs(self.action_manager.action[:, -6:]), axis=1)
-        state.info["log"]["wbc2p/action_abs_max"] = float(np.max(action_abs))
-        state.info["log"]["wbc2p/action_leg_abs_max"] = float(np.max(action_leg_abs))
-        state.info["log"]["wbc2p/action_arm_abs_max"] = float(np.max(action_arm_abs))
-        # ``action_manager.action`` is the raw policy output by UniLab
-        # contract.  The action term's target is logged separately so a
-        # diagnostic run can distinguish policy/reward growth from actuator
-        # target growth without changing either one.
+            arm.zero_()
+
+        actions = self.action_manager.action.abs()
         action_term = self.action_manager.get_term("joint_pos")
-        state.info["log"]["wbc2p/leg_target_clip_fraction"] = float(
-            np.mean(action_term._leg_target_clip_fraction)
-        )
-        target = getattr(action_term, "_target", None)
-        if target is not None:
-            state.info["log"]["wbc2p/target_abs_max"] = float(np.max(np.abs(target)))
+        metrics.update({
+            "wbc2p/leg_positive": leg_pos.mean(),
+            "wbc2p/leg_negative": leg_neg.mean(),
+            "wbc2p/reward_raw": state.reward.mean(),
+            "wbc2p/reward_leg": leg.mean(),
+            "wbc2p/reward_arm": arm.mean(),
+            "wbc2p/action_abs_max": actions.amax(),
+            "wbc2p/action_leg_abs_max": actions[:, :12].amax(),
+            "wbc2p/action_arm_abs_max": actions[:, -6:].amax(),
+            "wbc2p/leg_target_clip_fraction": torch.as_tensor(
+                action_term._leg_target_clip_fraction, device=self.device
+            ).mean(),
+            "wbc2p/target_abs_max": torch.as_tensor(action_term._target, device=self.device).abs().amax(),
+        })
+        metric_names = (*metrics, *(f"reward/{name}" for name in manager.step_reward_names))
+        metric_values = torch.cat((torch.stack(tuple(metrics.values())), manager.step_reward_means))
+        values = metric_values.unbind() if self.device_task else metric_values.tolist()
+        state.info["log"].update(zip(metric_names, values, strict=True))
+        channels = torch.stack((leg, arm), dim=-1)
+        state.info["wbc2p_reward"] = channels if self.device.type == "cuda" else channels.numpy()
         state.info["wbc2p_arm_enabled"] = np.asarray(not frozen, dtype=np.bool_)
-        # The environment reports the stage coefficient for diagnostics.
-        # The learner couples its imagined rewards with cooperation.beta.
-        state.info["wbc2p_hybrid_beta"] = np.asarray(
-            beta, dtype=get_global_dtype()
-        )
-        if self._cfg.wbc_switch.use_unified_observation:
-            # Expose the transformed leg reward as the public scalar.
+        state.info["wbc2p_hybrid_beta"] = np.asarray(0.5 * mix, dtype=np.float32)
+        if switch.use_unified_observation:
             state = state.replace(reward=leg)
         return state
 
+    def _channel_weights(self, mix, frozen):
+        # Arm rewards exclude velocity tracking. Hybrid-only terms enter both
+        # channels through the stage mix, after the term-specific scaling.
+        key = (mix, frozen, self.reward_manager.step_reward_names)
+        cached = getattr(self, "_channel_weight_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1:]
+        hybrid = {
+            "arm_manip_commands_tracking_combine", "hip_action_l2", "orientation_heuristic",
+            "arm_collision", "arm_control_smoothness_1", "arm_control_limits", "arm_energy",
+            "arm_dof_vel", "arm_dof_acc", "arm_action_rate", "arm_action_smoothness_1",
+        }
+        excluded = {"tracking_lin_vel", "tracking_ang_vel", "wheel_roll"}
+        switch = self._cfg.wbc_switch
+        scales = []
+        for name in key[2]:
+            scale = 1.0
+            if name == "tracking_lin_vel" and not frozen:
+                scale = 1.0 + mix * (switch.hybrid_tracking_lin_vel_ratio - 1.0)
+            elif name == "tracking_ang_vel" and not frozen:
+                scale = 1.0 + mix * (switch.hybrid_tracking_ang_vel_ratio - 1.0)
+            elif not frozen and switch.world_model_control and name in self._cfg.stage2_disabled_rewards:
+                scale = 1.0 - mix
+            elif name == "orientation_control":
+                scale = 0.5 + 0.5 * mix
+            scales.append(scale * mix if name in hybrid else scale)
+        weights = torch.tensor(scales, dtype=torch.float32, device=self.device)
+        arm_mask = torch.tensor([name not in excluded for name in key[2]], device=self.device)
+        self._channel_weight_cache = (key, weights, arm_mask)
+        return weights, arm_mask
+
     def export_world_model_state(self) -> np.ndarray:
         """Export root pose/world twist and joint state in actuator order."""
-        data = self.scene["robot"].data
+        data = self.robot_state
         with self.scene._scoped_state_reads():
+            joints = data.joints()
             return np.concatenate(
-                (data.root_link_pos_w, data.root_link_quat_w,
-                 data.root_link_lin_vel_w, data.root_link_ang_vel_w,
-                 data.joint_pos, data.joint_vel),
+                (data.root.read(), joints.joint_pos.cpu().numpy(), joints.joint_vel.cpu().numpy()),
                 axis=-1, dtype=np.float32,
             )
 
     def get_local_linvel(self) -> np.ndarray:
         """Return body-frame velocity for interactive target/current arrows."""
-        return np.asarray(
-            self._backend.get_sensor_data(self._cfg.sensor.local_linvel),
-            dtype=get_global_dtype(),
-        )
+        return self.backend.get_sensor_view(
+            self._cfg.sensor.local_linvel, device=self.device
+        ).cpu().numpy()
 
     def get_playback_model(self, env_index: int | None = None) -> Any:
         if getattr(self._cfg, "fixed_model_variants", None) is None:
+            if self.backend.backend_type in {"motrix", "motrix_gpu"}:
+                return Path(self._cfg.scene.model_file)
             visual_model_file = self.get_scene_visual_model_file()
             if visual_model_file:
                 return Path(visual_model_file)
         return super().get_playback_model(env_index)
+
+    def get_physics_state_snapshot(self) -> np.ndarray:
+        if self.backend.backend_type == "mjwarp" and not self.get_physics_state_layout().nmocap:
+            data = self.backend.get_state_views(("time", "qpos", "qvel"), device=self.device)
+            # The keyboard viewer also renders immediately after a paused reset.
+            return torch.cat((data["time"][:, None], data["qpos"], data["qvel"]), -1).cpu().numpy()
+        return super().get_physics_state_snapshot()
 
 
 class Go2ArmPush(ManagerTermBase):
@@ -1610,25 +1862,32 @@ class Go2ArmPush(ManagerTermBase):
     def __call__(
         self,
         env: "ManagerBasedRlEnv",
-        env_ids: np.ndarray | None,
+        env_ids: torch.Tensor | None,
         force: np.ndarray | tuple[float, float, float],
     ) -> None:
-        ids = (
-            np.arange(env.num_envs, dtype=np.int32)
-            if env_ids is None
-            else np.asarray(env_ids, dtype=np.int32)
-        )
+        count = env.num_envs if env_ids is None else env_ids.numel()
         samples = np.asarray(force, dtype=np.float64)
         if samples.shape != (3,):
             raise ValueError(f"go2_arm_push force must have shape (3,), got {samples.shape}")
         forces = np.broadcast_to(
             samples[None, None, :],
-            (len(ids), self._body_ids.size, 3),
+            (count, self._body_ids.size, 3),
         ).copy()
+        if env.backend.backend_type == "mjwarp":
+            # UniSim stages CPU payloads for the next tensor step, even while
+            # the previous step has left its host physics mirror unpublished.
+            full = torch.zeros((env.num_envs, self._body_ids.size, 3), dtype=torch.float32)
+            ids = slice(None) if env_ids is None else env_ids.cpu()
+            full[ids] = torch.as_tensor(forces, dtype=torch.float32)
+            op = IntervalTermOp(
+                INTERVAL_TERM_BODY_FORCE, full, body_ids=torch.tensor(self._body_ids)
+            )
+            env.backend.apply_interval_randomization(IntervalRandomizationPlan(ops=(op,)))
+            return
         self._entity.apply_body_wrench_to_sim(
             forces,
             None,
             self._body_ids,
-            env_ids=ids,
+            env_ids=env_ids,
             term_name="go2_arm_push",
         )

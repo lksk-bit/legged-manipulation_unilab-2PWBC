@@ -118,10 +118,10 @@ def test_go2_attitude_penalty_gate_is_opt_in(runtime, enable_gate):
         term = env.reward_manager.get_term_cfg(name)
         bridge.command.set_body_plan(zero_plan.numpy(), zero_plan.numpy())
         baseline = term.func(env, **term.params)
-        assert np.all(baseline > 0), name
+        assert (baseline > 0).all(), name
         bridge.command.set_body_plan(plan_np, zero_plan.numpy())
         attenuated = term.func(env, **term.params)
-        np.testing.assert_allclose(attenuated, baseline * expected.numpy(), rtol=1e-6)
+        torch.testing.assert_close(attenuated, baseline * expected)
 
         task.scales = {name: -1.0}
         baseline, _ = task.rewards(state, state, command, zero_plan, memory, memory)
@@ -154,7 +154,7 @@ def test_go2_leg_pose_is_quadratic_at_standstill_and_in_motion(runtime):
     term = env.reward_manager.get_term_cfg("leg_pose")
     actual = term.func(env, **term.params)
     imagined, _ = task.rewards(state, state, command, plan, memory, memory)
-    torch.testing.assert_close(-imagined, torch.from_numpy(actual))
+    torch.testing.assert_close(-imagined, actual)
 
     state[:, bridge.layout.q] = task.defaults
     hip = bridge.layout.q.start
@@ -210,7 +210,8 @@ def test_mirrorup_matches_reference_and_preserves_gradients(robot, tmp_path, mon
         task.cfg.reward_parameters.only_positive_rewards_ji22_style = False
         task.scales = {"mirrorup": -0.05 * env.step_dt}
         state = torch.from_numpy(bridge.state())
-        joint = np.zeros_like(bridge.robot.data.joint_pos)
+        robot_state = env.robot_state
+        joint = np.zeros_like(robot_state.joint_pos)
         rear_right, rear_left = (slice(9, 12), slice(6, 9)) if robot == "go2" else (
             slice(6, 9), slice(9, 12)
         )
@@ -228,12 +229,12 @@ def test_mirrorup_matches_reference_and_preserves_gradients(robot, tmp_path, mon
             (np.zeros(4), np.sqrt(1 - up_z**2), up_z)
         )
         monkeypatch.setattr(term, "_views", SimpleNamespace(read=lambda: sensors))
-        monkeypatch.setattr(term, "_entity", SimpleNamespace(data=SimpleNamespace(
+        monkeypatch.setattr(env, "robot_state", SimpleNamespace(
             joint_pos=joint,
-            joint_vel=bridge.robot.data.joint_vel,
-            default_joint_pos=bridge.robot.data.default_joint_pos,
-            root_link_pos_w=bridge.robot.data.root_link_pos_w,
-        )))
+            joint_vel=robot_state.joint_vel,
+            default_joint_pos=robot_state.default_joint_pos,
+            root_link_pos_w=robot_state.root_link_pos_w,
+        ))
         np.testing.assert_allclose(term(env, name="mirrorup"), expected, atol=1e-6)
         state[:, bridge.layout.q] = torch.from_numpy(joint)
         tilt = torch.zeros(4, 3)
@@ -419,7 +420,12 @@ def test_two_stage_transitions_and_planner_only_ee_gradient(runtime, tmp_path):
             name: second.modules[f"{name}_actor"].head[-1].weight.detach().clone()
             for name in second.names
         }
-        policy_stats = second.train_policies(replay.sample(1, 8, 4))
+        policy_batch = replay.sample(1, 8, 4)
+        # Include an exact zero continuation inside the batched rollout.
+        timeout = round(task.cfg.max_episode_seconds / task.dt)
+        policy_batch["elapsed"][0, 0] = timeout - 2
+        policy_stats = second.train_policies(policy_batch)
+        assert all(torch.isfinite(policy_stats[f"Loss/{name}_actor"]) for name in second.names)
         for name in ("rollout", "leg_backward", "arm_backward", "critic"):
             assert policy_stats[f"Perf/bptt_{name}_time"] > 0
         for name, weight in before.items():
@@ -503,7 +509,7 @@ def test_l1w_wheel_targets_and_planner_gradient(tmp_path, monkeypatch):
             [0.5, 0, 0], [0, 0.2, 0], [0, 0, 0.4], [1.2, 0, 0],
         ]
         bridge.command.phase[:] = 0.1
-        bridge.command._update_command(None)
+        bridge.command.compute(env.step_dt)
         np.testing.assert_array_equal(
             bridge.command._gait_is_active(bridge.command.vel_command_b),
             [False, True, True, True],
@@ -546,7 +552,8 @@ def test_l1w_wheel_targets_and_planner_gradient(tmp_path, monkeypatch):
             memory[..., :22], command, learner.policy.zeros(4)
         )
         assert action.shape == (4, 22)
-        assert history[0].shape == (4, 30, 64)
+        assert history[0].shape == (4, 6, 64)
+        assert history[1].shape == (4, 6, 20)
         torch.testing.assert_close(history[0][:, -1, 50:52], plan)
         torch.testing.assert_close(
             history[0][:, -1, -4:], torch.from_numpy(bridge.command.clock_inputs())
@@ -589,7 +596,7 @@ def test_l1w_wheel_targets_and_planner_gradient(tmp_path, monkeypatch):
             env.step(chosen.numpy())
             torch.testing.assert_close(torch.from_numpy(bridge.action._target), expected_target)
             torch.testing.assert_close(
-                torch.from_numpy(env._backend.get_state("ctrl")["ctrl"]),
+                env._backend.get_state_views("ctrl", device=env.device)["ctrl"],
                 expected_target,
             )
             pos, quat = bridge.command.ee_yaw_pose()
@@ -624,9 +631,7 @@ def test_l1w_rolling_reward_support_order_and_gradients(tmp_path, monkeypatch):
         force = np.zeros((4, 4, 3), dtype=np.float32)
         force[..., 2] = 50
         term = env.reward_manager.get_term_cfg("wheel_roll").func
-        monkeypatch.setattr(term, "_entity", SimpleNamespace(data=SimpleNamespace(
-            joint_vel=velocity
-        )))
+        monkeypatch.setattr(env, "robot_state", SimpleNamespace(joint_vel=velocity))
         real = term._robot_reward(env, "wheel_roll", c, force, None, None)
         np.testing.assert_allclose(real, [1, 0, 1, 0], atol=1e-6)
         # Only rear-left support. Sensor RBL=2 must select actuator RBL=3.
@@ -665,7 +670,6 @@ def test_l1w_rolling_reward_support_order_and_gradients(tmp_path, monkeypatch):
         # Low-speed commanded rolling is not a wheel standstill condition.
         c.vel_command_b[:] = [0.05, 0, 0]
         still = env.reward_manager.get_term_cfg("wheel_stand_still").func
-        monkeypatch.setattr(still, "_entity", term._entity)
         np.testing.assert_array_equal(
             still._robot_reward(env, "wheel_stand_still", c, force, None, None), np.zeros(4)
         )

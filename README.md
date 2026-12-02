@@ -33,7 +33,7 @@ Go2 uses the original demo’s Stage 2 checkpoint (`model_34999.pt` from the Nov
 
 ## Quick start
 
-From the repository root on Linux, with [uv](https://docs.astral.sh/uv/) and Python 3.10–3.13:
+From the repository root on Linux, with [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13:
 
 ```bash
 uv sync
@@ -54,15 +54,24 @@ When you pass a run directory, playback selects the highest-numbered `model_*.pt
 ## Train both stages
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash train_2pwbc.sh --task go2 \
-  1024 5000 30000 training.device=cuda:0 training.compile=true algo.utd=0.4
+bash train_2pwbc.sh --task go2 1024 5000 30000
 ```
 
 Choose `--task l1w` for L1-W. The three numbers set the parallel environments, Stage 1 updates, and additional Stage 2 updates. The launcher initializes Stage 2 from the final Stage 1 checkpoint and prints both run directories under `logs/2pwbc-mujoco/`.
 
+To train both actors and the pitch/roll planner together from scratch, pass `--joint` followed by the task, backend, environment count and total updates.
+
+```bash
+bash train_2pwbc.sh --joint --task l1w --sim mjwarp 2048 30000
+```
+
+Pass `--sim mjwarp` for NVIDIA GPU physics. The launcher installs the optional MJWarp dependencies and writes runs to `logs/2pwbc-mjwarp/`. For direct training or playback, use `uv run --extra mjwarp` with the corresponding command. See the [training guide](migration/README.md#mjwarp) for examples.
+
+Both tasks also support `--sim motrix` for MotrixSim CPU physics and `--sim mtxwarp` for MotrixSim CUDA physics. [Training and playback commands](migration/README.md#motrixsim-和-mtxwarp)
+
 Append these overrides to the training command. They apply to both stages.
 
-- `env.domain_rand.enabled=false` disables domain randomization (default `true`).
+- `env.domain_rand.enabled=true` enables domain randomization (default `false`).
 - `env.domain_rand.randomize_action_delay=true` enables random action delay (default `false`; requires DR).
 
 - **Stage 1** freezes the arm while the locomotion policy learns to follow velocity, pitch, and roll commands.

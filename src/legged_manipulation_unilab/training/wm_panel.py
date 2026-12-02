@@ -13,10 +13,11 @@ from rich.text import Text
 
 
 class TrainingPanel:
-    def __init__(self, stage, device, num_envs, iterations, enabled=True):
+    def __init__(self, stage, device, num_envs, iterations, enabled=True, *, sim="mujoco"):
         self.console = Console()
         self.stage = stage
         self.device = device
+        self.sim = {"mujoco": "MuJoCo", "mjwarp": "MJWarp", "motrix": "MotrixSim", "mtxwarp": "MtxWarp"}[sim]
         self.num_envs = num_envs
         self.progress = Progress(
             TextColumn("{task.description} {task.completed}/{task.total}"),
@@ -106,7 +107,7 @@ class TrainingPanel:
                 ),
             ),
             (
-                "MuJoCo",
+                self.sim,
                 (
                     ("Leg / arm reward", "Real/reward_leg", "Real/reward_arm"),
                     ("Pitch / roll error (°)", "Real/pitch_mae_deg", "Real/roll_mae_deg"),
@@ -120,7 +121,7 @@ class TrainingPanel:
                     ("Steps per second", "Perf/total_fps"),
                     ("Collected steps per env", "Perf/collection_steps_per_env"),
                     ("Collect / learn (s)", "Perf/collection_time", "Perf/learning_time"),
-                    ("MuJoCo step/reset (s)", "Perf/mujoco_time"),
+                    ("Simulation step/reset (s)", "Perf/simulation_time"),
                     (
                         "Physics / state update (s)",
                         "Perf/env_physics_time",

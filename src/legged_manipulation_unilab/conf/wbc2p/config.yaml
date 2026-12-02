@@ -11,7 +11,7 @@ algo:
   num_envs: 1024
   num_steps_per_env: 24
   # When set, overrides the fixed collection length for each learning update.
-  utd: null
+  utd: 0.4
   max_iterations: 1000
   save_interval: 100
   load_run: "-1"
@@ -20,12 +20,16 @@ algo:
 training:
   devices: null
   device: null
-  log_root: logs/2pwbc-mujoco
+  log_root: logs/2pwbc-${training.sim_backend}
   log_dir: null
   play_only: false
   live_panel: true
-  compile: false
+  # null follows the learner device for compile and cuda_graph (CUDA on, CPU off).
+  compile: null
   compile_backend: inductor
+  cuda_graph: null
+  # Zero-based iteration in this invocation, including when resuming. -1 disables capture.
+  profile_iteration: -1
 
 env:
   cpu_ids: null
@@ -63,7 +67,7 @@ replay:
 
 bptt:
   horizon: 32
-  batch_size: 256
+  batch_size: 512
   gamma: 0.99
   lam: 0.95
   critic_epochs: 5
@@ -71,7 +75,7 @@ bptt:
 
 policy:
   hidden_dims: [256, 256, 128]
-  history_length: 30
+  history_length: 6
   planner_scale: 0.4
   plan_vel: false
 

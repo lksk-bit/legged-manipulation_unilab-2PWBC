@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - /task/go2/base
+  - _self_
+
+training:
+  task_name: Go2ArmManipLoco
+  sim_backend: mjwarp
+
+env:
+  mjwarp_nconmax: 128
+  mjwarp_njmax: 256

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 
+from legged_manipulation_unilab.sim_backends import SIM_BACKENDS, canonical_backend
+
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="2PWBC keyboard playback")
     parser.add_argument("--run", required=True, help="Checkpoint file, run directory, or log group")
     parser.add_argument("--checkpoint", default="-1", help="Checkpoint iteration or filename")
     parser.add_argument("--device", help="Policy device, for example cpu or cuda:0")
+    parser.add_argument("--sim", type=canonical_backend, choices=SIM_BACKENDS, help="Override the checkpoint physics backend")
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--no-keyboard", action="store_true", help="Use sampled task commands")
     args = parser.parse_args(argv)
@@ -21,6 +24,7 @@ def main(argv: list[str] | None = None) -> None:
         args.device,
         args.speed,
         keyboard=not args.no_keyboard,
+        sim=args.sim,
     )
 
 

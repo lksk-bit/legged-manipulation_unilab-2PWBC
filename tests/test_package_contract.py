@@ -26,7 +26,7 @@ if __name__ == "__main__":
     queue = context.Queue()
     child = context.Process(target=worker, args=(queue,))
     child.start()
-    assert queue.get(timeout=30) == {task: {"mujoco"} for task in TASKS}
+    assert queue.get(timeout=30) == {task: {"mujoco", "mjwarp", "motrix", "mtxwarp"} for task in TASKS}
     child.join(timeout=30)
     assert child.exitcode == 0
 """)

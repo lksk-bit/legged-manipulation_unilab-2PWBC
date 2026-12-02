@@ -7,6 +7,7 @@ from unilab.base import registry
 from unilab.base.scene import SceneCfg
 
 from legged_manipulation_unilab.assets import ASSETS_ROOT_PATH
+from legged_manipulation_unilab.sim_backends import SIM_BACKENDS
 from legged_manipulation_unilab.tasks.go2_arm.base import Asset, Go2ArmSensor
 from legged_manipulation_unilab.tasks.go2_arm.manip_loco import (
     CommandsConfig,
@@ -96,4 +97,5 @@ def make_l1_w_arm_manip_loco_env(cfg: L1WArmManipLocoCfg, num_envs: int = 1, bac
     return make_go2_arm_manip_loco_env(cfg, num_envs, backend_type)
 
 
-registry.register_env("L1WArmManipLoco", make_l1_w_arm_manip_loco_env, "mujoco")
+for _backend in SIM_BACKENDS:
+    registry.register_env("L1WArmManipLoco", make_l1_w_arm_manip_loco_env, _backend)

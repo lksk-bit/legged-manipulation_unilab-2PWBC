@@ -15,6 +15,7 @@ class Go2ImaginedRewards(nn.Module):
         self.cfg = cfg.reward_parameters
         self.foot_velocity = layout.foot_vel
         self.register_buffer("raibert_centers", torch.tensor(cfg.asset.raibert_centers))
+        self.register_buffer("yaw_sign", torch.tensor([1.0, 1.0, -1.0, -1.0]))
 
     def forward(self, state, command, feet, feet_quat, yaw, force, contact_filter, delta_action):
         cfg = self.cfg
@@ -38,7 +39,7 @@ class Go2ImaginedRewards(nn.Module):
         desired_x = self.raibert_centers[:, 0] + raibert_phase * cmd[..., 0:1] * (0.5 / 3.0)
         desired_y = self.raibert_centers[:, 1] + (
             raibert_phase * cmd[..., 2:3] * (0.225 * 0.5 / 3.0)
-            * cmd.new_tensor([1.0, 1.0, -1.0, -1.0])
+            * self.yaw_sign
         )
         feet_xy = rotate(
             inverse(yaw).unsqueeze(-2).expand_as(feet_quat), feet - state[..., None, POS]

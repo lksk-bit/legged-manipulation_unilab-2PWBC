@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - /task/l1w/base
+  - _self_
+
+training:
+  task_name: L1WArmManipLoco
+  sim_backend: mjwarp
+
+env:
+  mjwarp_nconmax: 128
+  mjwarp_njmax: 256

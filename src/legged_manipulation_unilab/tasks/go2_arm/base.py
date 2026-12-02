@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from unilab.envs.manager_based_rl_env import ManagerBasedRlEnvCfg
-from unilab.utils.rotation import np_matrix_from_quat
+from unilab.utils.math import np_matrix_from_quat
 from unisim.backend.base import SimBackend
 
 from legged_manipulation_unilab.tasks.geometry import np_quat_orientation_error_local

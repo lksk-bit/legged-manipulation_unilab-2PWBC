@@ -1,0 +1,7 @@
+# @package _global_
+defaults:
+  - /task/go2/base
+  - _self_
+
+training:
+  sim_backend: motrix

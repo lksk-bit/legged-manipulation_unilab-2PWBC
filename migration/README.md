@@ -5,10 +5,11 @@
 | 文件 | 内容 |
 |---|---|
 | `conf/wbc2p/config.yaml` | World Model、Replay、BPTT、双策略和运行配置 |
-| `conf/wbc2p/task/go2/mujoco.yaml` | Go2 命令、控制和环境 |
+| `conf/wbc2p/task/go2/base.yaml` | Go2 共用命令、控制和环境 |
 | `conf/wbc2p/task/go2/rewards.yaml` | Go2 奖励权重、参数及 MuJoCo 和想象展开实现 |
-| `conf/wbc2p/task/l1w/mujoco.yaml` | L1-W 命令、控制和环境 |
+| `conf/wbc2p/task/l1w/base.yaml` | L1-W 共用命令、控制和环境 |
 | `conf/wbc2p/task/l1w/rewards.yaml` | L1-W 奖励权重、参数及 MuJoCo 和想象展开实现 |
+| `conf/wbc2p/task/{go2,l1w}/{mujoco,mjwarp,motrix,mtxwarp}.yaml` | 仿真后端及其接触容量、域随机化配置 |
 
 路径相对于 `src/legged_manipulation_unilab/`。使用 `uv run legged-train --task go2 --cfg stage=stage1` 打印最终配置。Go2 Stage 1 从任务文件读取 Raibert 权重，Stage 2 的权重为零。L1-W 的机身高度目标为 `0.30 m`，高度误差权重为 `-10`。
 
@@ -30,18 +31,67 @@ L1-W 使用加权奖励直接求和。当前 2PWBC 的双 Actor、Planner 姿态
 ## 从零开始
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash train_2pwbc.sh --task go2 \
-  1024 5000 30000 training.device=cuda:0 training.compile=true algo.utd=0.4
+bash train_2pwbc.sh --task go2 1024 5000 30000
 
-CUDA_VISIBLE_DEVICES=0 bash train_2pwbc.sh --task l1w \
-  1024 5000 30000 training.device=cuda:0 training.compile=true algo.utd=0.4
+bash train_2pwbc.sh --task l1w 1024 5000 30000
 ```
 
 `CUDA_VISIBLE_DEVICES` 选择物理 GPU，CUDA 对进程可见的设备从 `cuda:0` 开始编号。三项训练参数依次是并行环境数、Stage 1 更新数和 Stage 2 追加更新数。省略时默认取 `1024 1000 3000`。
 
-CUDA 训练用 BF16 计算 MLP，状态积分、FK、奖励和回报使用 FP32。`training.compile=true` 启用 Inductor。`algo.utd=0.4` 交替每个环境采集 2 步和 3 步。省略该选项时每轮采集 24 步。Replay 默认在 learner 设备上，`replay.storage_device=cpu` 可以改用 CPU。
+CUDA 训练默认使用 BF16 MLP、Inductor 和 CUDA Graph，状态积分、FK、奖励和回报使用 FP32。CPU 训练默认使用 eager。BPTT 批量为 512，World Model 每轮更新 4 次，Replay 存在训练设备上。默认 `algo.utd=0.4`，每个环境按 2 步、3 步交替采样。设置 `algo.utd=null` 可切换为每轮固定采集 `algo.num_steps_per_env` 步。
+
+DR 和随机动作延迟默认关闭。需要两者时，在命令末尾追加 `env.domain_rand.enabled=true env.domain_rand.randomize_action_delay=true`。
+
+`training.cuda_graph=true` 为 Stage 1 和 Stage 2 启用 CUDA Graph，可与 Inductor 一起使用。它覆盖 WM、BPTT Actor 和 Critic。MJWarp 和 MtxWarp 的采集策略、动作、真实奖励和指令张量运算也支持图重放。接触解码和选择性 reset 继续由后端调度。TensorBoard 的 `Perf/cuda_graph_*_replays` 显示各段实际重放次数。
+
+BPTT 会在每个更新内批量计算整段想象轨迹的 FK、奖励和 Critic 输入。已有 checkpoint 可以直接续训。评估稳态速度时，等待首次编译完成后再比较 `Perf/bptt_time` 与 `Perf/total_fps`。
+
+## MJWarp
+
+```bash
+bash train_2pwbc.sh --task l1w --sim mjwarp 1024 5000 30000
+```
+
+Go2 用 `--task go2`。训练脚本同步 MJWarp extra，日志位于 `logs/2pwbc-mjwarp/`。单独运行命令时用 `uv run --extra mjwarp`，续训脚本支持在位置参数前加 `--sim mjwarp`。`env.mjwarp_nconmax` 和 `env.mjwarp_njmax` 分别设置接触和约束容量。
+
+MJWarp 训练和续训脚本默认使用项目里的 `logs/.tmp/` 存放临时文件。可用 `TMPDIR` 指定其他可写目录。
+
+```bash
+uv run --extra mjwarp 2pwbc-play --run "${STAGE2_RUN}" --sim mjwarp --device cuda:0
+uv run 2pwbc-play --run "${STAGE2_RUN}" --sim mujoco --device cpu
+```
+
+两条命令都打开 MuJoCo 键盘窗口，`--sim` 决定实际推进机器人状态的物理后端。省略 `--sim` 时使用 checkpoint 记录的后端。
+
+## MotrixSim 和 MtxWarp
+
+```bash
+# MotrixSim 用 CPU 跑物理，World Model 和策略在 GPU 上训练
+bash train_2pwbc.sh --task go2 --sim motrix 512 5000 30000
+
+# MtxWarp 用 NVIDIA GPU 跑物理和学习
+bash train_2pwbc.sh --task l1w --sim mtxwarp 512 5000 30000
+```
+
+两个后端都支持 `--task go2` 和 `--task l1w`、两阶段训练和续训。`--sim motrixsim` 是 `--sim motrix` 的别名。脚本同步同名依赖 extra，日志分别写到 `logs/2pwbc-motrix/` 和 `logs/2pwbc-mtxwarp/`。MtxWarp 需要 Linux x86-64 和 NVIDIA CUDA。
+
+```bash
+uv run --extra motrix 2pwbc-play --run "${STAGE2_RUN}" --sim motrix --device cpu
+uv run --extra mtxwarp 2pwbc-play --run "${STAGE2_RUN}" --sim mtxwarp --device cuda:0
+```
+
+回放沿用 MuJoCo 键盘窗口，并关闭域随机化。训练时 MtxWarp 的足端接触力传感器使用求解器法向力，域随机化支持摩擦、PD 和任务层动作延迟，质量、质心、关节 armature 和外力推扰默认关闭。CPU Motrix 的 L1-W 保留配置中的 PD 增益，混合位置和轮电机模型的 PD 随机化默认关闭。
 
 ## 单独训练或续训
+
+使用 `--joint` 从随机初始化进行单阶段全身训练。第一个数字是并行环境数，第二个是总更新数。训练复用 Stage 2 的双 Actor、Planner 和奖励配置，初始 Replay 也由联合策略采集。新目录以 `_joint` 结尾，权重中的 `stage2` 表示回放时启用双策略。
+
+```bash
+bash train_2pwbc.sh --joint --task l1w --sim mjwarp 2048 30000
+# 在原目录追加 1000 轮，JOINT_RUN 指向上一次的运行目录
+bash train_2pwbc.sh --joint --task l1w --sim mjwarp 2048 1000 \
+  "algo.load_run=${JOINT_RUN}" "training.log_dir=${JOINT_RUN}"
+```
 
 下面用 L1-W 举例。Go2 用 `--task go2`。
 

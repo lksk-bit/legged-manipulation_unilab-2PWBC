@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 
 import numpy as np
 from unilab.base import registry
 from unilab.base.backend_factory import create_backend, env_backend_kwargs
-from unilab.base.cpu_runtime import apply_env_cpu_runtime
 from unilab.base.entity import EntityCfg
 from unilab.base.scene import SceneCfg
 from unilab.envs.manager_based_rl_env import ManagerBasedRlEnv
@@ -30,12 +31,14 @@ from unilab.managers.scene_entity_config import SceneEntityCfg
 from unilab.managers.termination_manager import TerminationTermCfg
 
 from legged_manipulation_unilab.assets import ASSETS_ROOT_PATH, resolve_scene
+from legged_manipulation_unilab.sim_backends import SIM_BACKENDS
 from legged_manipulation_unilab.tasks.go2_arm.base import (
     Go2ArmBaseCfg,
     Go2ArmSensor,
     build_go2_arm_position_gains,
 )
 from legged_manipulation_unilab.tasks.go2_arm.manager_env import (
+    _ARM_TOUCH_SENSORS,
     Go2ArmFallen,
     Go2ArmIKActionCfg,
     Go2ArmManagerBasedRlEnv,
@@ -451,6 +454,101 @@ class Go2ArmManipLocoCfg(Go2ArmBaseCfg):  # pyright: ignore[reportIncompatibleVa
         self.events = self._build_events()  # pyright: ignore[reportAttributeAccessIssue]
 
 
+def _scene_with_pd_gains(cfg: Go2ArmManipLocoCfg, directory: str, backend_type: str, task_sensors=None) -> SceneCfg:
+    """Apply the training PD gains before UniSim loads the backend model."""
+    import mujoco
+
+    source = Path(cfg.scene.model_file)
+    spec = mujoco.MjSpec.from_file(str(source))
+    spec.compiler.meshdir = str(source.parent / spec.compiler.meshdir)
+    spec.compiler.texturedir = str(source.parent / spec.compiler.texturedir)
+    gains = cfg.position_actuator_gains()
+    ids = np.arange(len(spec.actuators))[gains.get("actuator_ids", slice(None))]
+    kp, kd = (np.broadcast_to(gains[name], ids.shape) for name in ("kp", "kd"))
+    for index, p, d in zip(ids, kp, kd, strict=True):
+        actuator = spec.actuators[int(index)]
+        actuator.gainprm[0] = p
+        actuator.biasprm[1:3] = (-p, -d)
+    if cfg.iterations is not None:
+        spec.option.iterations = cfg.iterations
+    target = Path(directory) / source.name
+    xml = spec.to_xml()
+    if backend_type in {"motrix", "mtxwarp"}:
+        import xml.etree.ElementTree as ET
+
+        scene = ET.fromstring(xml)
+        for texture in scene.iter("texture"):
+            if texture.get("colorspace") == "auto":
+                del texture.attrib["colorspace"]
+        for index, mesh in enumerate(scene.iter("mesh")):
+            file = mesh.get("file")
+            if file and Path(file).suffix.lower() == ".stl":
+                # MotrixSim 1.0's mesh importer expects text geometry here.
+                alias = Path(directory) / f"mesh_{index}.obj"
+                _binary_stl_to_obj(Path(spec.compiler.meshdir) / file, alias)
+                mesh.set("file", str(alias))
+        for index, body in enumerate(scene.iter("body")):
+            if not body.get("name"):
+                body.set("name", f"wbc2p_body_{index}")
+        sensors = scene.find("sensor")
+        assert sensors is not None
+        motor_names = {motor.get("joint"): motor.get("name") for motor in scene.findall("./actuator/*")}
+        for sensor in sensors.findall("jointactuatorfrc"):
+            motor = motor_names[sensor.attrib.pop("joint")]
+            assert motor is not None
+            sensor.tag = "actuatorfrc"
+            sensor.set("actuator", motor)
+        if backend_type == "motrix":
+            model = spec.compile()
+            tcp = model.site(cfg.asset.ee_site_name)
+            tracked = {cfg.asset.base_name, model.body(int(model.site_bodyid[tcp.id])).name}
+            for name in sorted(tracked):
+                for kind, tag in (
+                    ("pos", "framepos"), ("quat", "framequat"),
+                    ("linvel", "framelinvel"), ("angvel", "frameangvel"),
+                ):
+                    ET.SubElement(sensors, tag, name=f"track_{kind}_w_{name}", objtype="xbody", objname=name)
+        if backend_type == "mtxwarp" and task_sensors is not None:
+            model = spec.compile()
+            for sensor in list(sensors):
+                name = sensor.get("name")
+                if sensor.tag == "actuatorfrc":
+                    task_sensors[name] = ("effort", sensor.attrib["actuator"])
+                elif sensor.tag == "touch":
+                    if name in _ARM_TOUCH_SENSORS:
+                        site = sensor.attrib["site"]
+                        task_sensors[name] = ("touch", (site, float(model.site(site).size[0])))
+                        ET.SubElement(sensors, "framepos", name=f"wbc2p_touch_pos_{name}", objtype="site", objname=site)
+                elif sensor.tag == "contact":
+                    if sensor.get("data", "found") == "found":
+                        sensor.set("data", "found")
+                        continue
+                    if name in cfg.sensor.feet_force:
+                        task_sensors[name] = ("contact", (sensor.attrib["geom1"], sensor.attrib["geom2"]))
+                else:
+                    continue
+                sensors.remove(sensor)
+        xml = ET.tostring(scene, encoding="unicode")
+    target.write_text(xml)
+    return replace(
+        cfg.scene, model_file=str(target), visual_model_file=cfg.scene.visual_model_file or str(source)
+    )
+
+
+def _binary_stl_to_obj(source: Path, target: Path) -> None:
+    """Translate the bundled binary STL triangles without changing their geometry."""
+    data = source.read_bytes()
+    triangle_type = np.dtype([("normal", "<f4", 3), ("points", "<f4", (3, 3)), ("flags", "<u2")])
+    count = int.from_bytes(data[80:84], "little")
+    if not count or len(data) != 84 + count * triangle_type.itemsize:
+        raise ValueError(f"Expected a binary STL mesh at {source}")
+    triangles = np.frombuffer(data, dtype=triangle_type, count=count, offset=84)
+    vertices, indices = np.unique(triangles["points"].reshape(-1, 3), axis=0, return_inverse=True)
+    with target.open("w") as file:
+        np.savetxt(file, vertices, fmt="v %.9g %.9g %.9g")
+        np.savetxt(file, indices.reshape(-1, 3) + 1, fmt="f %d %d %d")
+
+
 def make_go2_arm_manip_loco_env(
     cfg: Go2ArmManipLocoCfg,
     num_envs: int = 1,
@@ -461,7 +559,7 @@ def make_go2_arm_manip_loco_env(
         raise TypeError(f"Expected Go2ArmManipLocoCfg, got {type(cfg).__name__}")
     if not cfg.rewards:
         raise ValueError("Go2ArmManipLocoCfg.rewards must contain manager reward terms")
-    if backend_type != "mujoco":
+    if backend_type not in SIM_BACKENDS:
         raise ValueError(f"Unsupported Go2Arm backend: {backend_type}")
     cfg.prepare_runtime()
     cfg.validate()
@@ -473,36 +571,55 @@ def make_go2_arm_manip_loco_env(
     # invariant after overrides have been applied.
     if cfg.scene.default_keyframe_name is None:
         cfg.scene.default_keyframe_name = _GO2_ARM_DEFAULT_KEYFRAME
-    apply_env_cpu_runtime(cfg.cpu_ids)
     backend_kwargs: dict[str, Any] = {
         "base_name": cfg.asset.base_name,
-        "push_body_name": cfg.domain_rand.get("push_body_name", cfg.asset.base_name),
-        "position_actuator_gains": cfg.position_actuator_gains(),
-        "iterations": cfg.iterations,
         **env_backend_kwargs(cfg),
     }
-    backend = create_backend(
-        backend_type,
-        cfg.scene,
-        num_envs,
-        cfg.sim_dt,
-        body_state_required=True,
-        **backend_kwargs,
-    )
-    cfg.scene.entities = {
-        "robot": EntityCfg(
-            root_body_name=cfg.asset.base_name,
-            joint_names=backend.get_actuator_joint_names(),
-            body_names=cfg.robot_body_names(),
-            geom_names=(cfg.asset.ground,),
-            actuator_names=backend.get_actuator_names(),
-        )
-    }
+    if backend_type in {"motrix", "mtxwarp"}:
+        backend_kwargs.pop("post_step_forward_sensor", None)
+    if backend_type != "mtxwarp":
+        backend_kwargs["push_body_name"] = cfg.domain_rand.get("push_body_name", cfg.asset.base_name)
+    scene_tmp = None
+    backend = None
+    task_sensors = {}
     try:
-        return Go2ArmManagerBasedRlEnv(cfg, backend, num_envs)
+        if backend_type != "mujoco":
+            scene_tmp = TemporaryDirectory(prefix=f"2pwbc-{backend_type}-")
+            backend_scene = _scene_with_pd_gains(cfg, scene_tmp.name, backend_type, task_sensors)
+        else:
+            backend_scene = cfg.scene
+            backend_kwargs.update(
+                position_actuator_gains=cfg.position_actuator_gains(), iterations=cfg.iterations
+            )
+        backend = create_backend(
+            backend_type, backend_scene, num_envs, cfg.sim_dt,
+            body_state_required=True, **backend_kwargs,
+        )
+        cfg.scene.entities = {
+            "robot": EntityCfg(
+                root_body_name=cfg.asset.base_name,
+                joint_names=backend.get_actuator_joint_names(),
+                body_names=cfg.robot_body_names(),
+                geom_names=(cfg.asset.ground,),
+                actuator_names=backend.get_actuator_names(),
+            )
+        }
+        if backend_type == "mtxwarp":
+            from legged_manipulation_unilab.tasks.mtxwarp_sensors import MtxWarpSensors
+
+            sensors = MtxWarpSensors(backend, task_sensors, cfg.sim_dt)
+        else:
+            sensors = None
+        env = Go2ArmManagerBasedRlEnv(cfg, backend, num_envs, task_sensors=sensors)
+        env._generated_scene = scene_tmp
+        return env
     except Exception:
-        backend.cleanup_scene_assets()
+        if backend is not None:
+            backend.cleanup_scene_assets()
+        if scene_tmp is not None:
+            scene_tmp.cleanup()
         raise
 
 
-registry.register_env("Go2ArmManipLoco", make_go2_arm_manip_loco_env, "mujoco")
+for _backend in SIM_BACKENDS:
+    registry.register_env("Go2ArmManipLoco", make_go2_arm_manip_loco_env, _backend)

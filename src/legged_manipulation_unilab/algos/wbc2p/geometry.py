@@ -149,13 +149,16 @@ class Go2Kinematics(nn.Module):
         return torch.stack(positions, -2), torch.stack(rotations, -2)
 
 
-def ee_tracking(pos, quat, goal, goal_angles, cfg):
+def ee_tracking(pos, quat, goal, goal_angles, cfg, ranges=None):
+    if ranges is None:
+        ranges = pos.new_tensor(cfg.manip_lpy_range), pos.new_tensor(cfg.manip_rpy_range)
+    lpy_range, rpy_range = ranges
     lpy = cart_to_sphere(pos) - cart_to_sphere(goal)
     angles = tool_angles(quat) - goal_angles
     # Angular coordinates live on the circle.
     lpy = torch.cat((lpy[..., :1], torch.atan2(lpy[..., 1:].sin(), lpy[..., 1:].cos())), -1)
     angles = torch.atan2(angles.sin(), angles.cos())
     return torch.exp(
-        -cfg.manip_weight_lpy * (lpy.abs() / pos.new_tensor(cfg.manip_lpy_range)).sum(-1)
-        - cfg.manip_weight_rpy * (angles.abs() / pos.new_tensor(cfg.manip_rpy_range)).sum(-1)
+        -cfg.manip_weight_lpy * (lpy.abs() / lpy_range).sum(-1)
+        - cfg.manip_weight_rpy * (angles.abs() / rpy_range).sum(-1)
     )

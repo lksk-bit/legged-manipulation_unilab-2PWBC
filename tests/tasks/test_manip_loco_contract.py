@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
+import torch
 
 from legged_manipulation_unilab.assets import ASSETS_ROOT_PATH
 from legged_manipulation_unilab.cli import compose_config
@@ -83,8 +84,9 @@ def test_go2_arm_manip_loco_registered_manager_based():
     registry = _registry_module()
     assert registry.contains("Go2ArmManipLoco")
     meta = registry._envs["Go2ArmManipLoco"]
-    assert meta.support_sim_backend("mujoco")
-    assert not meta.support_sim_backend("motrix")
+    assert meta.supports_sim_backend("mujoco")
+    assert meta.supports_sim_backend("motrix")
+    assert meta.supports_sim_backend("mtxwarp")
     assert registry.resolve_reward_override_field("Go2ArmManipLoco") == "rewards"
 
 
@@ -119,9 +121,9 @@ def test_wbc2p_unified_frame_matches_reference_layout():
         command.set_velocity_command(np.array([0.2, -0.1, 0.4]))
         state = env.step(np.zeros((1, 18), dtype=np.float32))
         frame = state.obs["obs"][:, -63:]
-        robot = env.scene["robot"]
-        np.testing.assert_allclose(frame[:, :18], robot.data.joint_pos - robot.data.default_joint_pos)
-        np.testing.assert_allclose(frame[:, 18:30], robot.data.joint_vel[:, :12] * 0.05)
+        robot = env.robot_state
+        np.testing.assert_allclose(frame[:, :18], robot.joint_pos - robot.default_joint_pos)
+        np.testing.assert_allclose(frame[:, 18:30], robot.joint_vel[:, :12] * 0.05)
         np.testing.assert_allclose(frame[:, 30:48], 0.0)
         np.testing.assert_allclose(frame[:, 48:51], [[0.4, -0.2, 0.1]], atol=1e-6)
         np.testing.assert_allclose(frame[:, 59:63], np.sin(2 * np.pi * command.feet_phase))
@@ -224,7 +226,7 @@ def test_go2_arm_mba_reset_step_contract():
         assert obs["obs"].shape == (2, 380)
         state = env.step(np.zeros((2, 18), dtype=np.float32))
         assert state.reward.shape == (2,)
-        assert np.isfinite(state.reward).all()
+        assert torch.isfinite(state.reward).all()
         assert state.obs["obs"].shape == (2, 380)
     finally:
         env.close()
@@ -256,7 +258,7 @@ def test_go2_arm_effort_reward_terms_use_physics_state():
             "reward/loco_energy",
             "reward/dof_acc",
         } <= set(reward_log)
-        assert np.isfinite(state.reward).all()
+        assert torch.isfinite(state.reward).all()
         assert reward_log["reward/torques"] < 0.0
         assert reward_log["reward/loco_energy"] < 0.0
         assert reward_log["reward/dof_acc"] < 0.0
@@ -308,14 +310,14 @@ def test_go2_arm_default_state_uses_home_keyframe():
     env = _make_env(num_envs=2)
     try:
         keyframe = _home_keyframe_qpos()
-        entity = env.scene["robot"]
-        default_joint_pos = np.asarray(entity.data.default_joint_pos, dtype=np.float64)
+        robot = env.robot_state
+        default_joint_pos = np.asarray(robot.default_joint_pos, dtype=np.float64)
         default_joint_pos = default_joint_pos.reshape(env.num_envs, -1)
         expected_joint_pos = np.broadcast_to(keyframe[-18:], default_joint_pos.shape)
-        np.testing.assert_allclose(default_joint_pos, expected_joint_pos, atol=1e-9)
-        default_root_state = np.asarray(entity.data.default_root_state, dtype=np.float64)
+        np.testing.assert_allclose(default_joint_pos, expected_joint_pos, atol=1e-7)
+        default_root_state = np.asarray(robot.default_root_state, dtype=np.float64)
         default_root_state = default_root_state.reshape(env.num_envs, -1)
-        np.testing.assert_allclose(default_root_state[:, 2], keyframe[2], atol=1e-9)
+        np.testing.assert_allclose(default_root_state[:, 2], keyframe[2], atol=1e-7)
     finally:
         env.close()
 
@@ -339,13 +341,13 @@ def test_go2_arm_gait_reward_terms_read_matching_sensor_channels():
         num_envs = env.num_envs
 
         def sensor(name: str, column: int) -> np.ndarray:
-            data = np.asarray(env._backend.get_sensor_data(name), dtype=np.float64)
+            data = np.asarray(env._backend.get_sensor_view(name, device=env.device), dtype=np.float64)
             return data.reshape(num_envs, -1)[:, column]
 
         env.reset()
         for _ in range(15):
             state = env.step(np.zeros((num_envs, 18), dtype=np.float32))
-            assert np.isfinite(state.reward).all()
+            assert torch.isfinite(state.reward).all()
 
         forces = np.stack([sensor(name, -1) for name in env._cfg.sensor.feet_force], axis=1)
         heights = np.stack([sensor(name, 2) for name in env._cfg.sensor.feet_pos], axis=1)
@@ -399,7 +401,7 @@ def test_go2_arm_command_curriculum_expands_vel_limit_at_reset():
         low_before, high_before = _vel_limit(command)
         command._episode_tracking_sum[:] = 100.0  # 1.0 per step for 100 steps
         command._episode_steps[:] = 100
-        command.reset(np.arange(2, dtype=np.int32))
+        command.reset(torch.arange(2))
         low_after, high_after = _vel_limit(command)
         np.testing.assert_allclose(
             high_after, np.clip(high_before + [0.1, 0.05, 0.1], 0.0, [1.0, 0.4, 0.8])
@@ -443,7 +445,7 @@ def test_go2_arm_command_curriculum_disabled_keeps_vel_limit():
         low_before, high_before = _vel_limit(command)
         command._episode_tracking_sum[:] = 1.0
         command._episode_steps[:] = 100
-        command.reset(np.arange(2, dtype=np.int32))
+        command.reset(torch.arange(2))
         np.testing.assert_allclose(_vel_limit(command)[0], low_before)
         np.testing.assert_allclose(_vel_limit(command)[1], high_before)
     finally:
@@ -490,7 +492,7 @@ def test_go2_arm_play_profile_scene_keeps_home_keyframe():
     )
     try:
         assert env._cfg.scene.default_keyframe_name == "home"
-        default_joint_pos = np.asarray(env.scene["robot"].data.default_joint_pos)[0, :3]
+        default_joint_pos = env.robot_state.default_joint_pos[0, :3]
         np.testing.assert_allclose(default_joint_pos, [0.1, 0.8, -1.5], atol=1e-6)
     finally:
         env.close()
@@ -506,6 +508,6 @@ def test_go2_arm_ee_goal_world_available_for_play_overlay():
         goal_world = np.asarray(env.command_manager.get_term("task").curr_ee_goal_world)
         assert goal_world.shape == (2, 3)
         assert np.isfinite(goal_world).all()
-        assert np.isfinite(state.obs["obs"]).all()
+        assert torch.isfinite(state.obs["obs"]).all()
     finally:
         env.close()

@@ -11,13 +11,10 @@ from typing import Any
 import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
-from unilab.visualization.debug_primitives import (
-    append_debug_primitives_to_scene,
-    quat_from_z_axis,
-)
 from unilab.visualization.interactive_playback import KeyboardCommander, PlaybackControls
 from unisim.backend.base import DebugPrimitive
 from unisim.backend.mujoco.playback import resolve_render_play_model_files
+from unisim.visualization.debug_primitives import append_debug_primitives, quat_from_z_axis
 
 from legged_manipulation_unilab.tasks.go2_arm.manager_env import Go2ArmManipLocoCommand, _command
 
@@ -100,14 +97,18 @@ def disable_play_terminations(env: Any) -> None:
             dones.clear()
         for buf_name in ("_truncated_buf", "_terminated_buf"):
             buf = getattr(manager, buf_name, None)
-            if isinstance(buf, np.ndarray):
+            if isinstance(buf, torch.Tensor):
+                buf.zero_()
+            elif isinstance(buf, np.ndarray):
                 buf[:] = False
         if names:
             print(f"[play] disabled terminations: {', '.join(names)} (Backspace still resets)")
         else:
             print("[play] episode terminations already empty")
     pending = getattr(env, "_manual_reset_pending", None)
-    if isinstance(pending, np.ndarray):
+    if isinstance(pending, torch.Tensor):
+        pending.zero_()
+    elif isinstance(pending, np.ndarray):
         pending[:] = False
 
 
@@ -398,8 +399,8 @@ def run_keyboard_viewer(session: Any, cfg: DictConfig, *, keyboard: bool = True)
                 mujoco.mj_setState(mj_model, viz_data, phys, state_spec)
                 mujoco.mj_forward(mj_model, viz_data)
                 viewer.user_scn.ngeom = 0
-                append_debug_primitives_to_scene(
-                    viewer.user_scn, _viewer_overlays(command, session.data)
+                append_debug_primitives(
+                    viewer.user_scn, [_viewer_overlays(command, session.data)]
                 )
                 viewer.sync()
                 sleep_s = (ctrl_dt / max(float(controls.speed), 1e-6)) - (time.perf_counter() - t0)

@@ -33,7 +33,7 @@ def run_mlp(net, x):
 def wheel_action_bounds(env):
     if not env.cfg.asset.wheel_joint_names:
         return None
-    controls = env.scene["robot"].data.actuator_ctrl_range[12:-6]
+    controls = env.robot_state.actuator_ctrl_range[12:-6]
     return torch.tensor(controls, dtype=torch.float32) / env.cfg.control_config.wheel_action_scale
 
 
@@ -160,7 +160,13 @@ class DualPolicy(nn.Module):
         self.planner_scale = planner_scale
         self.arm_start = defaults.numel() - 6
         self.has_gait_phase = has_gait_phase
-        self.gait_thresholds = gait_thresholds
+        self.register_buffer(
+            "gait_thresholds", None if gait_thresholds is None else defaults.new_tensor(gait_thresholds),
+            persistent=False,
+        )
+        self.register_buffer("velocity_scale", defaults.new_tensor([2.0, 2.0, 0.25]), persistent=False)
+        self.register_buffer("plan_limit", defaults.new_tensor([0.3, 0.4]), persistent=False)
+        self.register_buffer("plan_minimum", defaults.new_tensor([-0.4, -0.4]), persistent=False)
         self.leg_width = 52 + 2 * (self.arm_start - 12) + (4 if self.has_gait_phase else 0)
         self.register_buffer("wheel_bounds", wheel_bounds, persistent=False)
         self.leg = Actor(self.leg_width, history, hidden, self.arm_start, bf16=bf16)
@@ -174,9 +180,7 @@ class DualPolicy(nn.Module):
 
     def plan(self, raw):
         scaled = raw * self.planner_scale
-        return torch.maximum(
-            torch.minimum(scaled, raw.new_tensor([0.3, 0.4])), raw.new_tensor([-0.4, -0.4])
-        ), scaled
+        return torch.maximum(torch.minimum(scaled, self.plan_limit), self.plan_minimum), scaled
 
     def forward(self, joints, joint_vel, quat, previous_action, command, histories, noise=None):
         """Consume only deployable proprioception/commands, arm first, same-step plan."""
@@ -203,7 +207,7 @@ class DualPolicy(nn.Module):
             pos[..., :12],
             0.05 * joint_vel[..., :self.arm_start],
             previous_action[..., :self.arm_start],
-            vel * vel.new_tensor([2.0, 2.0, 0.25]),
+            vel * self.velocity_scale,
             plan,
             goal,
             rpy,
@@ -212,7 +216,7 @@ class DualPolicy(nn.Module):
             phase = torch.where(vel.norm(dim=-1, keepdim=True) < 0.1, 0.25, command[..., 5:-6])
             clock = (2 * torch.pi * phase).sin()
             if self.gait_thresholds is not None:
-                active = (vel.abs() > vel.new_tensor(self.gait_thresholds)).any(-1, keepdim=True)
+                active = (vel.abs() > self.gait_thresholds).any(-1, keepdim=True)
                 clock = clock * active
             leg_features += (clock,)
         leg_frame = torch.cat(leg_features, -1)

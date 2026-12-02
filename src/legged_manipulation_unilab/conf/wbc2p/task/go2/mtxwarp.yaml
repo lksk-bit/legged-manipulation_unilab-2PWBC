@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - /task/go2/base
+  - _self_
+
+training:
+  sim_backend: mtxwarp
+
+env:
+  mtxwarp_max_contacts: 256
+  mtxwarp_max_contact_constraints: 400
+  domain_rand:
+    randomize_body_mass: false
+    random_com: false
+    randomize_dof_armature: false
+    push_robots: false

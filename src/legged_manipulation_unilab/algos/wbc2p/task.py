@@ -7,6 +7,8 @@ import torch
 from hydra.utils import get_class
 from torch import nn
 
+from legged_manipulation_unilab.tasks.control import motion_thresholds, raw_joint_targets
+
 from .bridge import ANG, LIN, POS, QUAT
 from .geometry import (
     Go2Kinematics,
@@ -65,18 +67,23 @@ class Task(nn.Module):
             (env.cfg.asset.ee_site_name, *feet, "imu"),
         )
         self.register_buffer(
-            "defaults", torch.tensor(robot.data.default_joint_pos[0], dtype=torch.float32)
+            "defaults", torch.tensor(env.robot_state.default_joint_pos[0], dtype=torch.float32)
         )
         self.register_buffer(
-            "control_bounds", torch.tensor(robot.data.actuator_ctrl_range, dtype=torch.float32)
+            "control_bounds", torch.tensor(env.robot_state.actuator_ctrl_range, dtype=torch.float32)
         )
-        joint_limits = torch.tensor(robot.data.soft_joint_pos_limits, dtype=torch.float32)
+        joint_limits = torch.tensor(env.robot_state.soft_joint_pos_limits, dtype=torch.float32)
         joint_limits[self.wheels] = 0.0
         center = joint_limits.mean(-1)
         half = (joint_limits[:, 1] - center) * env.cfg.reward_parameters.soft_dof_pos_limit
         self.register_buffer("lower", torch.minimum(center - half, self.defaults))
         self.register_buffer("upper", torch.maximum(center + half, self.defaults))
         self.register_buffer("hip", torch.tensor([0, 3, 6, 9]))
+        self.register_buffer("motion_threshold", self.defaults.new_tensor(motion_thresholds(self.cfg)))
+        self.register_buffer("leg_pose_weights", self.defaults.new_tensor([1.0, 1.0, 0.1] * 4))
+        rewards = self.cfg.reward_parameters
+        self.register_buffer("ee_lpy_range", self.defaults.new_tensor(rewards.manip_lpy_range))
+        self.register_buffer("ee_rpy_range", self.defaults.new_tensor(rewards.manip_rpy_range))
         active_positions = list(range(12))
         if self.stage2:
             active_positions += list(range(self.wheels.stop, self.layout.joint_count))
@@ -117,19 +124,12 @@ class Task(nn.Module):
             self.layout.control_widths, -1
         )
         executed = torch.where(delay > 0, last_action, action)
-        leg = self.defaults[:12] + self.leg_scale * executed[..., :12]
         stationary = self.stationary(command).unsqueeze(-1)
-        alpha = control.stand_action_smoothing
-        leg = torch.where(
-            stationary & (valid > 0),
-            alpha * last_target[..., :12] + (1 - alpha) * leg,
-            leg,
+        raw = raw_joint_targets(
+            executed, self.defaults, self.leg_scale, control.wheel_action_scale,
+            control.arm_action_scale if self.stage2 else 0.0,
+            last_target, stationary & (valid > 0), control.stand_action_smoothing,
         )
-        arm = self.defaults[self.arm] + executed[..., self.arm] * (
-            control.arm_action_scale if self.stage2 else 0.0
-        )
-        wheels = executed[..., self.wheels] * control.wheel_action_scale
-        raw = torch.cat((leg, wheels, arm), -1)
         target = torch.clamp(raw, self.control_bounds[:, 0], self.control_bounds[:, 1])
         history = torch.cat(
             (
@@ -147,14 +147,7 @@ class Task(nn.Module):
         return target, history
 
     def stationary(self, command):
-        stationary = (command[..., :3].abs() <= 0.1).all(-1)
-        cfg = self.cfg.command_config
-        if self.cfg.asset.wheel_joint_names and cfg.enable_gait_phase and cfg.gait_frequency > 0:
-            thresholds = command.new_tensor([
-                cfg.gait_x_threshold, cfg.gait_lateral_threshold, cfg.gait_yaw_threshold
-            ])
-            stationary = stationary & ~(command[..., :3].abs() > thresholds).any(-1)
-        return stationary
+        return (command[..., :3].abs() <= self.motion_threshold).all(-1)
 
     def kinematics(self, state):
         return self.fk(state[..., POS], state[..., QUAT], state[..., self.layout.q])
@@ -226,7 +219,7 @@ class Task(nn.Module):
             "ang_vel_xy": square_sum(ang[..., :2]),
             "roll": up_world[..., 0].square(),
             "base_height": (state[..., 2] - cfg.base_height_target).square(),
-            "leg_pose": (leg_pose_error.square() * qj.new_tensor([1.0, 1.0, 0.1] * 4)).sum(-1),
+            "leg_pose": (leg_pose_error.square() * self.leg_pose_weights).sum(-1),
             "mirrorup": 0.5 * (
                 square_sum(qj[..., :3] - qj[..., self.mirror_rear_right])
                 + square_sum(qj[..., 3:6] - qj[..., self.mirror_rear_left])
@@ -266,7 +259,9 @@ class Task(nn.Module):
             "dof_acc": square_sum(acceleration[..., :12]),
             "collision": state[..., self.layout.collision].sum(-1),
             "hip_action_l2": square_sum(action[..., self.hip]),
-            "arm_manip_commands_tracking_combine": ee_tracking(ee_pos, ee_quat, goal, angles, cfg),
+            "arm_manip_commands_tracking_combine": ee_tracking(
+                ee_pos, ee_quat, goal, angles, cfg, (self.ee_lpy_range, self.ee_rpy_range)
+            ),
             "orientation_heuristic": heuristic,
             "orientation_control": square_sum((up - desired_up(plan))[..., :2]),
             "arm_control_smoothness_1": ((raw_plan - last_plan).square() * (last_plan != 0)).sum(

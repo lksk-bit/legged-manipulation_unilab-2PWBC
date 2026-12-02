@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - /task/l1w/base
+  - _self_
+
+training:
+  sim_backend: motrix
+
+env:
+  domain_rand:
+    randomize_kp: false
+    randomize_kd: false

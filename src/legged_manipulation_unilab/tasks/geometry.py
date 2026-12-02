@@ -1,5 +1,6 @@
 import numpy as np
-from unilab.utils.rotation import np_quat_canonicalize, np_quat_inv, np_quat_mul
+import torch
+from unilab.utils.math import np_quat_canonicalize, np_quat_conjugate, np_quat_mul
 
 
 def np_quat_orientation_error_local(goal_quat: np.ndarray, curr_quat: np.ndarray) -> np.ndarray:
@@ -15,7 +16,7 @@ def np_quat_orientation_error_local(goal_quat: np.ndarray, curr_quat: np.ndarray
         goal = goal[None, :]
     if curr.ndim == 1:
         curr = curr[None, :]
-    rel = np_quat_mul(goal, np_quat_inv(curr))
+    rel = np_quat_mul(goal, np_quat_conjugate(curr))
     rel = np_quat_canonicalize(rel)
     sign = np.where(rel[:, 0:1] < 0.0, -1.0, 1.0)
     return rel[:, 1:] * sign
@@ -46,6 +47,19 @@ def np_cartesian_to_spherical(cart: np.ndarray) -> np.ndarray:
     phi = np.arctan2(cart[..., 2:3], cart[..., 0:1])
     theta = np.arcsin(np.clip(cart[..., 1:2] / length, -1.0, 1.0))
     return np.concatenate([length, phi, theta], axis=-1)
+
+
+def cartesian_to_spherical(cart: torch.Tensor) -> torch.Tensor:
+    """Go2-arm workspace coordinates with elevation toward positive y."""
+    x, y, z = cart.unbind(-1)
+    length = cart.square().sum(-1).clamp_min(1e-12).sqrt()
+    return torch.stack((length, torch.atan2(z, x), (y / length).clamp(-1, 1).asin()), -1)
+
+
+def spherical_to_cartesian(sphere: torch.Tensor) -> torch.Tensor:
+    length, phi, theta = sphere.unbind(-1)
+    radius = length * theta.cos()
+    return torch.stack((radius * phi.cos(), length * theta.sin(), radius * phi.sin()), -1)
 
 
 def np_quat_normalize(q: np.ndarray) -> np.ndarray:

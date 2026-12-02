@@ -33,7 +33,7 @@ Go2 沿用原演示的 Stage 2 权重，即 11 月 24 日训练的 `model_34999.
 
 ## 快速开始
 
-在 Linux 上安装 [uv](https://docs.astral.sh/uv/) 和 Python 3.10–3.13，然后在仓库根目录执行：
+在 Linux 上安装 [uv](https://docs.astral.sh/uv/) 和 Python 3.11–3.13，然后在仓库根目录执行：
 
 ```bash
 uv sync
@@ -54,15 +54,20 @@ uv run 2pwbc-play --run "${STAGE2_RUN}" --device cpu
 ## 两阶段训练
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash train_2pwbc.sh --task go2 \
-  1024 5000 30000 training.device=cuda:0 training.compile=true algo.utd=0.4
+bash train_2pwbc.sh --task go2 1024 5000 30000
 ```
 
 用 `--task l1w` 切换到 L1-W。三个数字依次为并行环境数、Stage 1 更新数和 Stage 2 追加更新数。启动脚本使用 Stage 1 的最终 checkpoint 初始化 Stage 2，并输出 `logs/2pwbc-mujoco/` 下的两个运行目录。
 
+使用 `--joint` 可从随机初始化同时训练底盘、机械臂和 Pitch/Roll Planner。两个数字分别是并行环境数和联合训练轮数。
+
+```bash
+bash train_2pwbc.sh --joint --task l1w --sim mjwarp 2048 30000
+```
+
 以下参数可加在训练命令末尾，对两个阶段都生效。
 
-- `env.domain_rand.enabled=false` 关闭域随机化（默认开启）。
+- `env.domain_rand.enabled=true` 开启域随机化（默认关闭）。
 - `env.domain_rand.randomize_action_delay=true` 开启随机动作延迟（默认关闭，需开启域随机化）。
 
 - **Stage 1** 固定机械臂，训练底盘策略跟踪速度、俯仰和横滚指令。
@@ -70,6 +75,10 @@ CUDA_VISIBLE_DEVICES=0 bash train_2pwbc.sh --task go2 \
 - **L1-W** 在腿和机械臂的关节位置目标之外增加四个轮速目标，并使用随速度指令启停的步态时钟。
 
 续训、权重兼容和 TensorBoard 用法见[训练指南](migration/README.md)。
+
+训练脚本支持用 `--sim mjwarp` 在 NVIDIA GPU 上运行物理仿真。脚本会同步 MJWarp 可选依赖，日志写入 `logs/2pwbc-mjwarp/`。[MJWarp 训练和回放指令](migration/README.md#mjwarp)
+
+Go2 和 L1-W 也支持 `--sim motrix`（CPU 物理）和 `--sim mtxwarp`（CUDA 物理）。[MotrixSim 和 MtxWarp 训练及回放指令](migration/README.md#motrixsim-和-mtxwarp)
 
 ## 修改任务或控制器
 
