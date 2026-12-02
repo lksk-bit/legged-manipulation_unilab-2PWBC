@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections import deque
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from fractions import Fraction
 from pathlib import Path
 
@@ -189,7 +189,7 @@ def resume(learner, checkpoint, cfg):
     return int(checkpoint["iteration"]) + 1
 
 
-def _make_env(cfg, envs, *, collector_observations=False, device=None):
+def _make_env(cfg, envs, *, collector_observations=False, device=None, training_autoreset=False):
     from legged_manipulation_unilab.assets import ensure_assets
 
     sim = cfg.training.sim_backend
@@ -236,6 +236,13 @@ def _make_env(cfg, envs, *, collector_observations=False, device=None):
                 "legged_manipulation_unilab.tasks.go2_arm.manager_env.Go2ArmReward"
             ):
                 term["func"] = f"{L1WArmReward.__module__}.{L1WArmReward.__name__}"
+    masked = (
+        sim == "mjwarp" and training_autoreset and cfg.training.get("cuda_graph", False)
+        and cfg.env.get("autoreset_cuda_graph", True)
+    )
+    override["autoreset_cuda_graph"] = bool(masked)
+    if masked:
+        override["finite_validation_mode"] = "deferred"
     if collector_observations:
         override["wm_collector_observations"] = True
     env = create_env(cfg, num_envs=envs, env_cfg_override=override)
@@ -258,10 +265,15 @@ class Collector:
         self.layout = bridge.layout
         self.history = learner.policy.zeros(env.num_envs)
         self.episode_lengths = deque(maxlen=100)
+        self.device_lengths = (
+            torch.zeros(100, device=self.device) if self.device.type == "cuda" else None
+        )
         self.noise_scale = torch.tensor(
             [cfg.replay.exploration_std] * self.layout.joint_count + [cfg.replay.planner_exploration_std] * 2,
             device=self.device,
         )
+        if env.masked_autoreset:
+            env.register_autoreset_collector(bridge)
         self.state = None
         self.context = None
         self.policy_step = self._policy_step
@@ -327,7 +339,8 @@ class Collector:
         completed_lengths = []
         reward_terms: list[list[torch.Tensor | float]] = []
         reward_names = ()
-        step_time = reset_time = 0.0
+        sim_spans, reset_spans = [], []
+        on_cuda = self.device.type == "cuda"
         step_timings = {}
         bridge, learner, env = self.bridge, self.learner, self.env
         terminations = torch.zeros(2, device=env.device)
@@ -370,9 +383,9 @@ class Collector:
                     )
                     action = np.ascontiguousarray(action)
                 bridge.command.set_body_plan(plan_np, raw_plan_np)
-            started = time.perf_counter()
+            sim_begin = learner._mark()
             result = env.step(action)
-            step_time += time.perf_counter() - started
+            sim_spans.append((sim_begin, learner._mark()))
             timing = result.info.get("timing", {})
             for key, metric in _ENV_STEP_TIMINGS.items():
                 if key in timing:
@@ -380,10 +393,16 @@ class Collector:
 
             # The next state is reused as the next observation unless a
             # terminal reset changes the physics.
-            self.state = bridge.state()
-            target = bridge.action._target
+            if env.masked_autoreset:
+                self.state = env.collector_reset_state.clone()
+                next_state, target = result.info["wm_next_state"], result.info["wm_target"]
+            else:
+                self.state = next_state = bridge.state()
+                applied = bridge.action._target
+                target = applied.clone() if self.device_resident else applied.copy()
             record.update(
-                next_state=self.state, target=target.clone() if self.device_resident else target.copy(),
+                next_state=next_state,
+                target=target,
                 action=action,
             )
             records.append(record)
@@ -403,12 +422,20 @@ class Collector:
                 )
             reward_terms.append([log[name] for name in reward_names])
             terminations += torch.stack((result.terminated.sum(), result.truncated.sum()))
+            if env.masked_autoreset:
+                keep = (~done)[:, None, None]
+                self.history = tuple(h * keep for h in self.history)
+                if env.cfg.domain_rand.get("enabled", False):
+                    self.context = bridge.context()
+                reset_spans.append(env.autoreset_events)
+                continue
             reset_ids = done.nonzero().flatten()
             if reset_ids.numel():
-                completed_lengths.append(env.episode_length_buf.index_select(0, reset_ids))
-                started = time.perf_counter()
+                if self.device_lengths is None:
+                    completed_lengths.append(env.episode_length_buf.index_select(0, reset_ids))
+                reset_begin = learner._mark()
                 env.reset(reset_ids)
-                reset_time += time.perf_counter() - started
+                reset_spans.append((reset_begin, learner._mark()))
                 self.state, self.context = bridge.state(), bridge.context()
                 keep = (~done).to(self.device)[:, None, None]
                 self.history = tuple(h * keep for h in self.history)
@@ -420,8 +447,9 @@ class Collector:
         )
         learner.policy.leg.normalizer.update(leg_frame)
         learner.policy.arm.normalizer.update(arm_frame)
+        done_batch = torch.stack(dones)
         self.replay.append_many(
-            torch.stack(dones),
+            done_batch,
             **replay_fields,
             leg_frame=leg_frame,
             arm_frame=arm_frame,
@@ -434,38 +462,110 @@ class Collector:
             x, y, z = vector.unbind(-1)
             return torch.stack((torch.atan2(-x, torch.hypot(y, z)), torch.atan2(y, z)), -1)
 
-        pitch_mae, roll_mae = (tilt(up) - tilt(goal_up)).abs().mean((0, 1)).rad2deg().tolist()
-        leg, arm = torch.stack(rewards).mean(dim=0).tolist()
-        falls, timeouts = terminations.tolist()
+        pitch_mae, roll_mae = (tilt(up) - tilt(goal_up)).abs().mean((0, 1)).rad2deg().unbind()
+        leg, arm = torch.stack(rewards).mean(dim=0).unbind()
+        falls, timeouts = terminations.unbind()
         metric_means = (
-            torch.stack([torch.stack(row) for row in reward_terms]).mean(dim=0).tolist()
+            torch.stack([torch.stack(row) for row in reward_terms]).mean(dim=0).unbind()
             if env.device_task else np.mean(reward_terms, axis=0).tolist()
         )
+        # Use the same clock as collection. A host timer in env.step can
+        # include pending GPU work from the previous iteration.
+        sim_total = sim_spans if env.masked_autoreset else sim_spans + reset_spans
+
+        def duration(spans):
+            return spans if on_cuda else sum(end - start for start, end in spans)
+
         stats = {
             "Real/reward_leg": leg,
             "Real/reward_arm": arm,
             "Real/falls": falls,
             "Real/timeouts": timeouts,
-            "Perf/simulation_time": step_time + reset_time,
+            "Perf/simulation_time": duration(sim_total),
             "Real/pitch_mae_deg": pitch_mae,
             "Real/roll_mae_deg": roll_mae,
-            "Perf/env_step_time": step_time,
-            "Perf/env_reset_time": reset_time,
+            "Perf/env_reset_time": duration(reset_spans),
             **step_timings,
             **dict(zip(reward_names, metric_means, strict=True)),
         }
         if self.cfg.training.sim_backend == "mujoco":
             stats["Perf/mujoco_time"] = stats["Perf/simulation_time"]
         if learner.cuda_graph:
+            if env.autoreset_graph is not None:
+                stats["Perf/cuda_graph_autoreset_replays"] = env.autoreset_graph.replays
             stats["Perf/cuda_graph_collection_policy_replays"] = self.policy_step.replays
             if env.device_task:
                 for name, graph in env.collection_cuda_graphs.items():
                     stats[f"Perf/cuda_graph_collection_{name}_replays"] = graph.replays
-        if completed_lengths:
-            self.episode_lengths.extend(torch.cat(completed_lengths).tolist())
-        if self.episode_lengths:
-            stats["Real/mean_episode_length"] = float(np.mean(self.episode_lengths))
+        if self.device_lengths is not None:
+            # Keep the last 100 completed episodes in time/row order without
+            # nonzero() or a device read to determine how many rows ended.
+            lengths = torch.where(done_batch.to(self.device), batch["elapsed"] + 1, 0)
+            values = torch.cat((self.device_lengths, lengths.flatten()))
+            order = torch.arange(len(values), device=values.device).masked_fill(values == 0, -1)
+            last = order.topk(len(self.device_lengths)).values.flip(0)
+            self.device_lengths.copy_(values[last.clamp_min(0)].masked_fill(last < 0, 0))
+            count = (self.device_lengths > 0).sum()
+            stats["Real/mean_episode_length"] = self.device_lengths.sum() / count.clamp_min(1)
+        else:
+            if completed_lengths:
+                self.episode_lengths.extend(torch.cat(completed_lengths).tolist())
+            if self.episode_lengths:
+                stats["Real/mean_episode_length"] = float(np.mean(self.episode_lengths))
         return stats
+
+
+class IterationMetrics:
+    """Own one iteration's scalar snapshot until its asynchronous copy finishes."""
+
+    def __init__(self, iteration, stats, device):
+        self.iteration = iteration
+        self.scalars, self.spans = {}, {}
+        tensors = {}
+        for key, value in stats.items():
+            if isinstance(value, tuple):
+                self.spans[key] = (value,)
+            elif isinstance(value, list):
+                self.spans[key] = value
+            elif isinstance(value, torch.Tensor) and value.is_cuda:
+                tensors[key] = value
+            else:
+                self.scalars[key] = float(value)
+        self.keys = tuple(tensors)
+        self.ready = None
+        if device.type == "cuda":
+            # One copy on the producer stream. Graph outputs can safely be
+            # reused next iteration after the stack has taken its snapshot.
+            if tensors:
+                packed = torch.stack(tuple(tensors.values()))
+                self.host = torch.empty_like(packed, device="cpu", pin_memory=True)
+                self.host.copy_(packed, non_blocking=True)
+            self.ready = torch.cuda.Event()
+            self.ready.record(torch.cuda.current_stream(device))
+
+    def finish(self, envs):
+        if self.ready is not None:
+            self.ready.synchronize()
+        values = self.scalars
+        if self.keys:
+            values.update(zip(self.keys, self.host.tolist(), strict=True))
+        if values.pop("_invalid_gradient", 0):
+            raise FloatingPointError("2PWBC detected a non-finite gradient norm")
+        for key, intervals in self.spans.items():
+            values[key] = sum(
+                start.elapsed_time(end) / 1000 if self.ready is not None else end - start
+                for start, end in intervals
+            )
+        if "Perf/env_reset_time" in values:
+            values["Perf/env_step_time"] = values["Perf/simulation_time"] - values["Perf/env_reset_time"]
+        if values.get("Real/mean_episode_length") == 0:
+            del values["Real/mean_episode_length"]
+        collect = values["Perf/collection_time"]
+        learning = values["Perf/world_model_time"] + values["Perf/bptt_time"]
+        values["Perf/learning_time"] = learning
+        values["Perf/replay_and_collection_time"] = collect - values["Perf/simulation_time"]
+        values["Perf/total_fps"] = envs * values["Perf/collection_steps_per_env"] / (collect + learning)
+        return values
 
 
 def resolve_training_device(cfg):
@@ -559,9 +659,9 @@ def _train_run(cfg, run, source, device, steps_per_update):
         saved_backend = checkpoint_data["config"]["training"].get("sim_backend", "mujoco")
         if saved_backend != cfg.training.sim_backend:
             raise ValueError(f"Continuing {run} requires the same physics backend")
-    env = _make_env(cfg, cfg.algo.num_envs, collector_observations=True, device=device)
+    env = _make_env(cfg, cfg.algo.num_envs, collector_observations=True, device=device, training_autoreset=True)
     try:
-        env.set_autoreset(False)
+        env.set_autoreset(env.masked_autoreset)
         env.reset(seed=cfg.algo.seed)
         bridge = TaskBridge(env)
         task = Task(bridge, cfg.bptt.termination_softness).to(device)
@@ -580,6 +680,8 @@ def _train_run(cfg, run, source, device, steps_per_update):
         print(f"2PWBC training using {sim} on {device} ({precision}): {run.resolve()}", flush=True)
         if learner.cuda_graph:
             print("CUDA Graph enabled for collection and learner updates", flush=True)
+        if env.masked_autoreset:
+            print("MJWarp fixed-shape autoreset CUDA Graph enabled", flush=True)
         panel = TrainingPanel(
             device,
             env.num_envs,
@@ -587,7 +689,7 @@ def _train_run(cfg, run, source, device, steps_per_update):
             enabled=cfg.training.live_panel,
             sim=sim,
         )
-        with SummaryWriter(str(run), purge_step=start if continuing else None) as writer, panel:
+        with SummaryWriter(str(run), purge_step=start if continuing else None) as writer, panel, ExitStack() as on_exit:
             remaining = max(cfg.replay.warmup_steps, cfg.world_model.prediction_window)
             while remaining:
                 chunk = min(remaining, cfg.algo.num_steps_per_env)
@@ -596,6 +698,25 @@ def _train_run(cfg, run, source, device, steps_per_update):
             panel.start_updates(compiling=cfg.training.compile)
             stop = start + cfg.algo.max_iterations
             profile_iteration = cfg.training.get("profile_iteration", -1)
+            pending = None
+
+            def publish(*, save=False):
+                nonlocal pending
+                if pending is None:
+                    return
+                metrics, pending = pending, None
+                values = metrics.finish(env.num_envs)
+                if save and env.masked_autoreset:
+                    env.poll_finite_validation(force=True)
+                for key, value in values.items():
+                    writer.add_scalar(key, value, metrics.iteration)
+                checkpoint = None
+                if save:
+                    save_checkpoint(run, metrics.iteration, learner, cfg)
+                    checkpoint = run / f"model_{metrics.iteration}.pt"
+                panel.update(metrics.iteration, values, checkpoint)
+
+            on_exit.callback(publish)  # Flush a completed iteration on interruption.
             for iteration in range(start, stop):
                 # Take the difference in cumulative collection budgets. Using
                 # the saved iteration preserves the alternating phase on resume.
@@ -605,60 +726,49 @@ def _train_run(cfg, run, source, device, steps_per_update):
                 profile = iteration - start == profile_iteration
                 nvtx = torch.cuda.nvtx.range if profile else lambda _: nullcontext()
                 with torch.cuda.profiler.profile() if profile else nullcontext():
-                    begin = time.perf_counter()
+                    begin = learner._mark()
                     with nvtx("2PWBC/Collection"):
                         stats = collector.collect(collect_steps)
-                    collected = time.perf_counter()
+                    collected = learner._mark()
                     with nvtx("2PWBC/World model"):
-                        for update in range(cfg.world_model.updates):
-                            batch = replay.sample(
-                                cfg.world_model.prediction_window, cfg.world_model.batch_size, policy=False
-                            )
-                            if batch is None:
-                                raise RuntimeError(
-                                    "No contiguous episode segment in replay for the WM window"
-                                )
+                        batches = replay.sample_dynamics(
+                            cfg.world_model.prediction_window, cfg.world_model.batch_size,
+                            cfg.world_model.updates,
+                        )
+                        if batches is None:
+                            raise RuntimeError("No contiguous episode segment in replay for the WM window")
+                        for update, batch in enumerate(batches):
                             stats.update(learner.train_dynamics(
                                 batch, diagnostics=update + 1 == cfg.world_model.updates,
                             ))
-                        if learner.cuda_graph:
-                            learner.check_gradients()
-                        elif device.type == "cuda":
-                            torch.cuda.synchronize(device)
-                    wm_finished = time.perf_counter()
+                    wm_finished = learner._mark()
+                    # Captured actor timing events are reused on its next replay.
+                    # Read the previous period after enqueueing fresh collection
+                    # and WM work, before issuing another actor graph.
+                    publish()
                     with nvtx("2PWBC/BPTT"):
                         starts = replay.sample(
                             1, cfg.bptt.batch_size, cfg.policy.history_length
                         )
-                        stats.update(learner.train_policies(starts))
+                        stats.update(learner.train_policies(starts, defer_metrics=device.type == "cuda"))
                         if learner.cuda_graph:
                             stats.update({
                                 "Perf/cuda_graph_wm_replays": learner.wm_update.replays,
                                 "Perf/cuda_graph_actor_replays": learner.actor_update.replays,
                                 "Perf/cuda_graph_critic_replays": learner.critic_update.replays,
                             })
-                        stats = {k: float(v) for k, v in stats.items()}
-                    finished = time.perf_counter()
-                stats.update(
-                    {
-                        "Perf/collection_steps_per_env": collect_steps,
-                        "Perf/collection_time": collected - begin,
-                        "Perf/learning_time": finished - collected,
-                        "Perf/world_model_time": wm_finished - collected,
-                        "Perf/bptt_time": finished - wm_finished,
-                        "Perf/replay_and_collection_time": collected
-                        - begin
-                        - stats["Perf/simulation_time"],
-                        "Perf/total_fps": env.num_envs * collect_steps / (finished - begin),
-                    }
-                )
-                for key, value in stats.items():
-                    writer.add_scalar(key, value, iteration)
-                checkpoint = None
-                if (iteration + 1) % cfg.algo.save_interval == 0 or iteration + 1 == stop:
-                    save_checkpoint(run, iteration, learner, cfg)
-                    checkpoint = run / f"model_{iteration}.pt"
-                panel.update(iteration, stats, checkpoint)
+                            stats["_invalid_gradient"] = learner._invalid_gradient
+                    finished = learner._mark()
+                stats.update({
+                    "Perf/collection_steps_per_env": collect_steps,
+                    "Perf/collection_time": (begin, collected),
+                    "Perf/world_model_time": (collected, wm_finished),
+                    "Perf/bptt_time": (wm_finished, finished),
+                })
+                pending = IterationMetrics(iteration, stats, device)
+                save = (iteration + 1) % cfg.algo.save_interval == 0 or iteration + 1 == stop
+                if save or device.type != "cuda":
+                    publish(save=save)
     finally:
         env.close()
 

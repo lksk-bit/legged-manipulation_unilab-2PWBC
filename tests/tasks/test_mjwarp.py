@@ -11,7 +11,13 @@ from legged_manipulation_unilab.algos.wbc2p.task import Task
 from legged_manipulation_unilab.cli import compose_config
 from legged_manipulation_unilab.tasks.go2_arm import manager_env
 from legged_manipulation_unilab.tasks.l1_w_arm.rewards import L1WArmReward
-from legged_manipulation_unilab.training.wbc2p import Collector, _make_env, resume, save_checkpoint
+from legged_manipulation_unilab.training.wbc2p import (
+    Collector,
+    IterationMetrics,
+    _make_env,
+    resume,
+    save_checkpoint,
+)
 
 
 @pytest.mark.slow
@@ -29,8 +35,9 @@ def test_mjwarp_control_and_randomization(robot, width, graph):
         "env.domain_rand.action_delay_probability=1.0",
         "env.domain_rand.push_interval=2",
     ], task=robot)
-    env = _make_env(cfg, 3, collector_observations=True, device="cuda:0")
+    env = _make_env(cfg, 3, collector_observations=True, device="cuda:0", training_autoreset=True)
     try:
+        assert not env.masked_autoreset  # Physical randomization uses row-selected resets.
         env.set_autoreset(False)
         env.reset(seed=31)
         bridge = TaskBridge(env)
@@ -122,6 +129,7 @@ def test_cuda_graph_preserves_updates_on_resume(tmp_path):
                 for name in learner.names:
                     assert torch.isfinite(stats[f"Loss/{name}_actor"])
                     assert torch.isfinite(stats[f"Loss/{name}_critic"])
+            assert learner.device_schedule.graph.replays == 2
             assert learner.wm_update.replays == 11
             assert learner.actor_update.replays == learner.critic_update.replays == 2
             expected = {
@@ -229,3 +237,66 @@ def test_device_rewards_match_host_and_replay_clocks(robot, host_reward, monkeyp
                         reference.reset(ids)
     finally:
         env.close()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("robot", ["go2", "l1w"])
+def test_autoreset_replays_preserve_terminal_transition(robot):
+    if not torch.cuda.is_available():
+        pytest.skip("MJWarp requires CUDA")
+    pytest.importorskip("mujoco_warp")
+    cfg = compose_config("wbc2p", "mjwarp", [
+        "training.cuda_graph=true", "training.compile=false",
+        "world_model.hidden_dims=[32,32]", "policy.hidden_dims=[32,32]",
+    ], task=robot)
+    env = _make_env(cfg, 4, collector_observations=True, device="cuda:0", training_autoreset=True)
+    try:
+        env.reset(seed=19)
+        bridge = TaskBridge(env)
+        learner = Learner(Task(bridge, 0.08).to(env.device), bridge, cfg, env.device)
+        replay = Replay(20, 4, env.device, 19)
+        collector = Collector(learner, replay, env, bridge, cfg)
+        assert env.masked_autoreset
+        limit = round(env.cfg.max_episode_seconds / env.step_dt)
+        # Warmup, graph capture/replay, and changing masks including an empty mask.
+        for t, rows in enumerate(([0], [], [], [1, 2], [], [0, 1, 2, 3])):
+            counts = torch.zeros_like(env.episode_length_buf)
+            counts[rows] = limit
+            env.set_episode_length_buf(counts)
+            stats = collector.collect(1)
+            done = replay.data["done"][t]
+            assert done.tolist() == [i in rows for i in range(4)]
+            terminal = replay.data["next_state"][t]
+            after = bridge.state()
+            torch.testing.assert_close(collector.state, after)
+            torch.testing.assert_close(terminal[~done], after[~done])
+            assert ((terminal[done] - after[done]).abs().sum(-1) > 0).all()
+            assert (replay.data["target"][t][done].abs().sum(-1) > 0).all()
+            assert not bridge.action._target[done].count_nonzero()
+            for history in collector.history:
+                assert not history[done].count_nonzero()
+                assert (history[~done].abs().sum((-2, -1)) > 0).all()
+        assert stats["Perf/cuda_graph_autoreset_replays"] > 0
+        assert replay.episode.tolist() == [2, 2, 2, 1]
+    finally:
+        env.close()
+
+
+def test_async_metrics_snapshot_survives_graph_output_reuse():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA metric readback requires a CUDA device")
+    device = torch.device("cuda")
+    live = torch.tensor(3., device=device)
+    invalid = torch.tensor(0., device=device)
+    stats = {
+        "loss": live, "_invalid_gradient": invalid, "Perf/collection_time": 1.,
+        "Perf/world_model_time": 1., "Perf/bptt_time": 1., "Perf/simulation_time": 0.5,
+        "Perf/collection_steps_per_env": 3,
+    }
+    first = IterationMetrics(0, stats, device)
+    live.fill_(9)
+    invalid.fill_(1)
+    second = IterationMetrics(1, stats, device)
+    assert first.finish(4)["loss"] == 3.
+    with pytest.raises(FloatingPointError, match="non-finite gradient"):
+        second.finish(4)

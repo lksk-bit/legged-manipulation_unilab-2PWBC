@@ -8,5 +8,6 @@ training:
   sim_backend: mjwarp
 
 env:
+  autoreset_cuda_graph: true
   mjwarp_nconmax: 128
   mjwarp_njmax: 256

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from time import monotonic
 
 from rich.console import Console, Group
 from rich.live import Live
@@ -31,8 +32,10 @@ class TrainingPanel:
         self.stats = {}
         self.status = "Filling replay"
         self.checkpoint = None
+        self.next_refresh = 0.0
+        self.pending_iteration = None
         self.live = (
-            Live(self.render(), console=self.console, refresh_per_second=2)
+            Live(get_renderable=self.render, console=self.console, auto_refresh=False)
             if enabled and self.console.is_terminal
             else None
         )
@@ -45,12 +48,14 @@ class TrainingPanel:
     def __exit__(self, exc_type, exc, tb):
         if self.live is not None:
             self.live.stop()
+        elif self.pending_iteration is not None:
+            self._print_summary(self.pending_iteration)
 
     def start_updates(self, *, compiling=False):
         self.status = "Compiling first update" if compiling else "World model + BPTT"
         self.progress.start_task(self.task)
         if self.live is not None:
-            self.live.update(self.render(), refresh=True)
+            self.live.refresh()
         elif compiling:
             print("Compiling first WM and BPTT update", flush=True)
 
@@ -61,15 +66,25 @@ class TrainingPanel:
         self.progress.advance(self.task)
         if checkpoint is not None:
             self.checkpoint = checkpoint
+        self.pending_iteration = iteration
+        now = monotonic()
+        if now < self.next_refresh:
+            return
+        self.next_refresh = now + 1.0
         if self.live is not None:
-            self.live.update(self.render(), refresh=True)
+            self.live.refresh()
         else:
-            print(
-                f"Training iteration {iteration}: WM={stats['WorldModel/loss']:.5f} "
-                f"leg={stats['Loss/leg_actor']:.5f} arm={stats['Loss/arm_actor']:.5f} "
-                f"{stats['Perf/total_fps']:,.0f} steps/s",
-                flush=True,
-            )
+            self._print_summary(iteration)
+        self.pending_iteration = None
+
+    def _print_summary(self, iteration):
+        stats = self.stats
+        print(
+            f"Training iteration {iteration}: WM={stats['WorldModel/loss']:.5f} "
+            f"leg={stats['Loss/leg_actor']:.5f} arm={stats['Loss/arm_actor']:.5f} "
+            f"{stats['Perf/total_fps']:,.0f} steps/s",
+            flush=True,
+        )
 
     def sparkline(self):
         values = list(self.history)[-25:]

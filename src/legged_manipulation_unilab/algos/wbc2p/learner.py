@@ -17,6 +17,7 @@ from torch._functorch import config as functorch_config
 from torch.nn.functional import binary_cross_entropy
 
 from .bridge import ANG, LIN, POS, QUAT
+from .command_schedule import ImaginedCommandSchedule
 from .cuda_graph import CudaGraph
 from .geometry import inverse, multiply
 from .model import DualPolicy, Dynamics, mlp, run_mlp, wheel_action_bounds
@@ -88,6 +89,12 @@ class Learner:
             self.modules[f"{name}_critic"] = self.critics[name]
             rates[f"{name}_critic"] = cfg.optimizer.critic_lr
         self.cuda_graph = self.device.type == "cuda" and cfg.training.get("cuda_graph", False)
+        self.device_schedule = (
+            ImaginedCommandSchedule(
+                bridge, int(cfg.bptt.horizon), self.device, int(cfg.algo.seed) + 1,
+                cuda_graph=self.cuda_graph,
+            ) if self.device.type == "cuda" else None
+        )
         self.optimizers = {
             k: torch.optim.Adam(
                 m.parameters(), lr=rates[k], betas=(0.9, 0.95),
@@ -259,7 +266,7 @@ class Learner:
         done = self.task.termination(next_state, elapsed + 1)
         return leg, arm, done, ee
 
-    def train_policies(self, batch):
+    def train_policies(self, batch, *, defer_metrics=False):
         # The two actors backpropagate twice through the same compiled rollout.
         context = (
             functorch_config.patch(donated_buffer=False)
@@ -267,16 +274,18 @@ class Learner:
             else nullcontext()
         )
         with context:
-            return self._train_policies(batch)
+            return self._train_policies(batch, defer_metrics)
 
-    def _train_policies(self, batch):
-        schedule_start = perf_counter()
-        horizon = int(self.cfg.bptt.horizon)
-        schedule = self.bridge.command_schedule(
-            batch["command_state"][0].cpu().numpy(), horizon + 1, self.rng
-        )
-        schedule = torch.as_tensor(schedule, device=self.device)
-        schedule_time = perf_counter() - schedule_start
+    def _train_policies(self, batch, defer_metrics):
+        schedule_start = self._mark()
+        snapshot = batch["command_state"][0]
+        if self.device_schedule is None:
+            schedule = torch.as_tensor(self.bridge.command_schedule(
+                snapshot.numpy(), self.cfg.bptt.horizon + 1, self.rng
+            ), device=self.device)
+        else:
+            schedule = self.device_schedule(snapshot)
+        schedule_end = self._mark()
         self.world.requires_grad_(False)
         self.critics.requires_grad_(False)
         s, ctrl, context, elapsed = (
@@ -289,22 +298,20 @@ class Learner:
         critic_start = self._mark()
         critic_logs = self.critic_update(*critic_inputs)
         finished = self._mark()
-        if self.device.type == "cuda":
-            finished.synchronize()
-        self.check_gradients()
         rollout_start, actor_start, actor_end, backward_marks = marks
-        return {
-            **logs,
-            **critic_logs,
-            "Perf/bptt_schedule_time": schedule_time,
-            "Perf/bptt_rollout_time": self._elapsed_time(rollout_start, actor_start),
-            "Perf/bptt_actor_time": self._elapsed_time(actor_start, actor_end),
-            "Perf/bptt_critic_time": self._elapsed_time(critic_start, finished),
-            **{
-                f"Perf/bptt_{name}_backward_time": self._elapsed_time(*interval)
-                for name, interval in backward_marks.items()
-            },
+        timings = {
+            "Perf/bptt_schedule_time": (schedule_start, schedule_end),
+            "Perf/bptt_rollout_time": (rollout_start, actor_start),
+            "Perf/bptt_actor_time": (actor_start, actor_end),
+            "Perf/bptt_critic_time": (critic_start, finished),
+            **{f"Perf/bptt_{name}_backward_time": span for name, span in backward_marks.items()},
         }
+        if not defer_metrics:
+            if self.device.type == "cuda":
+                finished.synchronize()
+            self.check_gradients()
+            timings = {key: self._elapsed_time(*span) for key, span in timings.items()}
+        return {**logs, **critic_logs, **timings}
 
     def _mark(self):
         if self.device.type == "cuda":

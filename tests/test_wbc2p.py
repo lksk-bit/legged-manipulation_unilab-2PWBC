@@ -16,6 +16,7 @@ from legged_manipulation_unilab.algos.wbc2p.bridge import (
     Q,
     TaskBridge,
 )
+from legged_manipulation_unilab.algos.wbc2p.command_schedule import ImaginedCommandSchedule
 from legged_manipulation_unilab.algos.wbc2p.geometry import (
     ee_tracking,
     multiply,
@@ -683,8 +684,10 @@ def test_replay_respects_reset_and_ring_wrap():
             leg_frame=x,
             arm_frame=x,
         )
-    sample = replay.sample(3, 32)
-    assert set(sample["state"][0, :, 0].tolist()) == {6.0}
+    for sample in replay.sample_dynamics(3, 32, 4):
+        torch.testing.assert_close(sample["state"][:, :, 0], torch.arange(6., 9.)[:, None].expand(-1, 32))
+        torch.testing.assert_close(sample["next_state"], sample["state"] + 1)
+    assert replay.sample_dynamics(4, 32, 4) is None
     history = replay.sample(1, 32, 4)
     start_at_reset = history["state"][0, :, 0] == 9
     assert start_at_reset.any()
@@ -718,3 +721,46 @@ def test_replay_chunk_matches_single_writes_after_ring_wrap():
     for k in sequential.data:
         torch.testing.assert_close(sequential.data[k], chunked.data[k])
     torch.testing.assert_close(sequential.episode, chunked.episode)
+
+
+@pytest.mark.parametrize(("robot", "use_phase"), [("go2", True), ("l1w", True), ("l1w", False)])
+def test_tensor_schedule_matches_manager_across_command_switches(robot, use_phase):
+    # Fixed draws make the trajectories directly comparable across RNG devices.
+    cfg = compose_config("wbc2p", "mujoco", [
+        f"++env.command_config.enable_gait_phase={str(use_phase).lower()}",
+        "env.command_config.vel_limit=[[0.4,0,0],[0.4,0,0]]",
+        "env.command_config.zero_command_prob=0", "env.command_config.resample_time_s=0.08",
+        "env.goal_ee.traj_time_range=[0.04,0.04]", "env.goal_ee.hold_time_range=[0.04,0.04]",
+        "env.goal_ee.sphere_l_range=[0.45,0.45]", "env.goal_ee.sphere_phi_range=[0.1,0.1]",
+        "env.goal_ee.sphere_theta_range=[0,0]", "env.goal_ee.delta_orn_r=[0.3,0.3]",
+        "env.goal_ee.delta_orn_p=[0.2,0.2]", "env.goal_ee.delta_orn_y=[0.1,0.1]",
+    ], task=robot)
+    env = _make_env(cfg, 3, collector_observations=True)
+    try:
+        env.reset(seed=7)
+        bridge = TaskBridge(env)
+        cmd = bridge.command
+        cmd.vel_command_b[:] = [1.2, 0, 0]
+        cmd.time_left[:] = torch.tensor([0.01, 0.03, 0.08])
+        cmd._arm_goal_timer[:] = [0, 1, 3]
+        cmd._ee_goal_sphere[:] = [0.6, 0.2, 0.1]
+        cmd.ee_goal_orn_quat[:] = [1, 0, 0, 0]
+        snapshot = bridge.command_state()
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        tensor = torch.as_tensor(snapshot, device=device)
+        schedule = ImaginedCommandSchedule(bridge, 13, device, 7, cuda_graph=device == "cuda")
+        for held in (False, True):
+            if held:
+                cmd.enable_velocity_hold()
+                cmd.enable_ee_hold()
+                snapshot = bridge.command_state()
+                tensor = torch.as_tensor(snapshot, device=device)
+            expected = bridge.command_schedule(snapshot, 14, np.random.default_rng(7))
+            real_rng = env.rng.generator.get_state()
+            for _ in range(3):
+                actual = schedule(tensor)
+                np.testing.assert_allclose(actual.cpu().numpy(), expected, atol=2e-6, rtol=1e-5)
+            torch.testing.assert_close(env.rng.generator.get_state(), real_rng)
+            np.testing.assert_array_equal(bridge.command_state(), snapshot)
+    finally:
+        env.close()

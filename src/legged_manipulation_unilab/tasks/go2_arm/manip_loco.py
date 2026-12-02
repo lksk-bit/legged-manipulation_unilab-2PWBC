@@ -11,6 +11,7 @@ import numpy as np
 from unilab.base import registry
 from unilab.base.backend_factory import create_backend, env_backend_kwargs
 from unilab.base.entity import EntityCfg
+from unilab.base.reset_selection import reset_selection_capable, supports_reset_selection
 from unilab.base.scene import SceneCfg
 from unilab.envs.manager_based_rl_env import ManagerBasedRlEnv
 from unilab.envs.mdp import (
@@ -21,6 +22,7 @@ from unilab.envs.mdp import (
     randomize_rigid_body_com,
     randomize_rigid_body_mass,
     reset_root_state_uniform,
+    reset_root_state_uniform_fused,
     reset_scene_to_default,
     time_out,
 )
@@ -193,6 +195,12 @@ class WBCSwitchConfig:
 
     use_unified_observation: bool = False
     world_model_control: bool = False
+
+
+@reset_selection_capable
+def _masked_scene_default(env, env_ids):
+    # UniLab's scene reset already stages qpos/qvel through its fixed-width mask.
+    reset_scene_to_default(env, env_ids)
 
 
 @registry.envcfg("Go2ArmManipLoco")
@@ -436,7 +444,21 @@ class Go2ArmManipLocoCfg(Go2ArmBaseCfg):  # pyright: ignore[reportIncompatibleVa
             self.observations["critic"].terms["state"].history_length = (
                 self.history.num_critic_history
             )
-        self.events = self._build_events()  # pyright: ignore[reportAttributeAccessIssue]
+        events = self._build_events()
+        if self.autoreset_cuda_graph:
+            events["reset_scene_to_default"].func = _masked_scene_default
+            events["reset_root_state_uniform"].func = reset_root_state_uniform_fused
+            blockers = [
+                name for name, term in events.items()
+                if term.mode == "reset" and not supports_reset_selection(term.func)
+            ]
+            if self.curriculum_config.enable:
+                blockers.append("velocity curriculum")
+            if blockers:
+                print(f"Using selected-row resets for {', '.join(blockers)}", flush=True)
+                self.autoreset_cuda_graph = False
+                events = self._build_events()
+        self.events = events  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def _scene_with_pd_gains(cfg: Go2ArmManipLocoCfg, directory: str, backend_type: str, task_sensors=None) -> SceneCfg:

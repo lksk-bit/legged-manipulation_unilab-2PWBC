@@ -304,9 +304,10 @@ class TaskBridge:
             setattr(command, k, values)
             cursor += width
         result = []
-        for _ in range(steps):
+        for index in range(steps):
+            if index:
+                command.compute(self.env.step_dt)
             result.append(command.policy_command())
-            command.compute(self.env.step_dt)
         return np.stack(result)
 
     def current_command(self):

@@ -41,7 +41,7 @@ CUDA 训练默认使用 BF16 MLP、Inductor 和 CUDA Graph，状态积分、FK�
 
 DR 和随机动作延迟默认关闭。需要两者时，在命令末尾追加 `env.domain_rand.enabled=true env.domain_rand.randomize_action_delay=true`。
 
-`training.cuda_graph=true` 启用 CUDA Graph，可与 Inductor 一起使用。它覆盖 WM、BPTT Actor 和 Critic。MJWarp 和 MtxWarp 的采集策略、动作、真实奖励和指令张量运算也支持图重放。接触解码和选择性 reset 继续由后端调度。TensorBoard 的 `Perf/cuda_graph_*_replays` 显示各段实际重放次数。
+`training.cuda_graph=true` 启用 CUDA Graph，可与 Inductor 一起使用。它覆盖 WM、BPTT Actor 和 Critic。MJWarp 和 MtxWarp 的采集策略、动作、真实奖励和指令张量运算也支持图重放。MJWarp 训练默认启用固定形状的自动重置图，可追加 `env.autoreset_cuda_graph=false` 切回逐行重置。当速度课程或某个物理随机化重置项需要逐行执行时，会自动切回并打印原因。固定形状采样每步消耗随机数，同一种子在两种重置方式下的轨迹会有差异。TensorBoard 的 `Perf/cuda_graph_*_replays` 显示各段实际重放次数。CUDA 训练逐轮异步回读标量，保存检查点前会校验并写入该轮指标。
 
 BPTT 会在每个更新内批量计算整段想象轨迹的 FK、奖励和 Critic 输入。评估稳态速度时，等待首次编译完成后再比较 `Perf/bptt_time` 与 `Perf/total_fps`。
 

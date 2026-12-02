@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 from unilab.base.entity import Entity
+from unilab.base.reset_selection import ResetSelection
 from unilab.envs.manager_based_rl_env import ManagerBasedRlEnv
 from unilab.managers.action_manager import ActionTerm, ActionTermCfg
 from unilab.managers.command_manager import CommandTerm, CommandTermCfg
@@ -187,6 +188,7 @@ class Go2ArmIKActionCfg(ActionTermCfg):
 
 
 class Go2ArmIKAction(ActionTerm):
+    supports_reset_selection = True
     cfg: Go2ArmIKActionCfg
 
     def __init__(self, cfg: Go2ArmIKActionCfg, env: "ManagerBasedRlEnv"):
@@ -267,7 +269,20 @@ class Go2ArmIKAction(ActionTerm):
     def raw_action(self) -> torch.Tensor:
         return torch.as_tensor(self._raw_actions, device=self._env.device)
 
-    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    def reset(self, env_ids: torch.Tensor | ResetSelection | slice | None = None) -> None:
+        if isinstance(env_ids, ResetSelection):
+            mask = env_ids.mask
+            for value in (self._raw_actions, self._target, self._previous_target, self._last_last_target,
+                          self._unclipped_target, self._previous_unclipped_target,
+                          self._last_last_unclipped_target):
+                torch.as_tensor(value).masked_fill_(mask[:, None], 0)
+            torch.as_tensor(self._leg_target_clip_fraction).masked_fill_(mask, 0)
+            torch.as_tensor(self._has_previous_leg_target).masked_fill_(mask, False)
+            if self._randomize_action_delay:
+                sampled = self._env.rng.random(self.num_envs) < self._action_delay_probability
+                delayed = torch.as_tensor(self.action_delayed)
+                delayed.copy_(torch.where(mask, sampled, delayed))
+            return
         ids = (
             env_ids.cpu().numpy()
             if isinstance(env_ids, torch.Tensor) and not self._on_device else env_ids
@@ -1071,7 +1086,8 @@ class ManipLocoReward(ManagerTermBase):
         super().__init__(env)
         self._name = str(cfg.params["name"])
         self._task_cfg = _task_cfg(env)
-        if env.device_task:
+        self.supports_reset_selection = env.device_task
+        if self.supports_reset_selection:
             return
         self._arm = slice(-6, None)
         # Go2 actuator legs are FL, FR, RL, RR. L1-W uses FL, FR, RR, RL.
@@ -1642,6 +1658,20 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
             self._reward_host_joints = None
             self._reward_host_sensors = None
 
+    def register_autoreset_collector(self, bridge):
+        self.collector_bridge = bridge
+        self.collector_reset_state = torch.empty_like(bridge.state())
+
+    def _run_masked_autoreset(self):
+        # Events bracket the graph launch on its producer stream. Host wall
+        # time here only measures submission and misses the actual reset work.
+        stream = torch.cuda.current_stream(self.device)
+        begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        begin.record(stream)
+        super()._run_masked_autoreset()
+        end.record(stream)
+        self.autoreset_events = begin, end
+
     def reset(self, env_ids=None, *, seed=None):
         if isinstance(env_ids, np.ndarray):
             env_ids = torch.as_tensor(env_ids, dtype=torch.int64, device=self.device)
@@ -1650,6 +1680,9 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
             self._task_sensors.clear(env_ids)
         if self.device_task:
             self.device_rewards.reset(env_ids)
+        if isinstance(env_ids, ResetSelection) and hasattr(self, "collector_bridge"):
+            # Graph replay publishes the post-reset state to a fixed address.
+            self.collector_reset_state.copy_(self.collector_bridge.state())
         return result
 
     def init_state(self):
@@ -1678,8 +1711,25 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
             # action history and what action-rate rewards observe.
             actions = actions.clamp(-clip, clip)
         state = super().step(actions)
+        if not self.masked_autoreset:
+            self._reward_channels(state)
+        if self._cfg.wbc_switch.use_unified_observation:
+            return state.replace(reward=torch.as_tensor(state.info["wbc2p_reward"][:, 0], device=self.device))
+        return state
+
+    def update_state(self, state):
+        state = super().update_state(state)
+        if self.masked_autoreset:
+            # Called after physics and before UniLab overwrites reset rows.
+            # Both tensors own their storage for the entire replay append.
+            if getattr(self, "collector_bridge", None) is not None:
+                state.info["wm_next_state"] = self.collector_bridge.state()
+                state.info["wm_target"] = self.collector_bridge.action._target.clone()
+            self._reward_channels(state)
+        return state
+
+    def _reward_channels(self, state):
         manager = self.reward_manager
-        switch = self._cfg.wbc_switch
         arm_mask = self._arm_reward_mask()
         weighted = manager.step_rewards * self.step_dt
         leg_pos = weighted.clamp_min(0).sum(-1)
@@ -1718,9 +1768,6 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
         state.info["log"].update(zip(metric_names, values, strict=True))
         channels = torch.stack((leg, arm), dim=-1)
         state.info["wbc2p_reward"] = channels if self.device.type == "cuda" else channels.numpy()
-        if switch.use_unified_observation:
-            state = state.replace(reward=leg)
-        return state
 
     def _arm_reward_mask(self):
         names = tuple(self.reward_manager.step_reward_names)

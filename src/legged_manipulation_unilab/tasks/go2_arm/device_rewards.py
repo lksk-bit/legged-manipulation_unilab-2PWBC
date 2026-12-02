@@ -1,6 +1,7 @@
 """Real Go2 and L1-W rewards from the current simulator tensors."""
 
 import torch
+from unilab.base.reset_selection import ResetSelection
 
 from legged_manipulation_unilab.algos.wbc2p.cuda_graph import CudaGraph
 from legged_manipulation_unilab.algos.wbc2p.geometry import (
@@ -80,6 +81,12 @@ class DeviceRewards:
         self.limit_indices = torch.tensor(self.limit_joints, device=env.device)
 
     def reset(self, env_ids=None):
+        if isinstance(env_ids, ResetSelection):
+            mask = env_ids.mask[:, None]
+            self.previous_velocity.copy_(torch.where(mask, self.env.robot_state.joints().joint_vel,
+                                                     self.previous_velocity))
+            self.previous_contact.masked_fill_(mask, False)
+            return
         ids = slice(None) if env_ids is None else env_ids
         self.previous_velocity[ids] = self.env.robot_state.joints().joint_vel[ids]
         self.previous_contact[ids] = False

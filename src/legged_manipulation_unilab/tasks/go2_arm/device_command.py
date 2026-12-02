@@ -14,22 +14,11 @@ from legged_manipulation_unilab.algos.wbc2p.geometry import (
     yaw_quat,
 )
 from legged_manipulation_unilab.tasks.geometry import cartesian_to_spherical, spherical_to_cartesian
+from legged_manipulation_unilab.tasks.go2_arm.command_sampling import CommandSampler, euler_quat
 from legged_manipulation_unilab.tasks.go2_arm.manager_env import (
     Go2ArmManipLocoCommand,
     clip_ee_goal_cart,
 )
-
-
-def _euler_quat(angles):
-    roll, pitch, yaw = (angles / 2).unbind(-1)
-    cr, cp, cy = roll.cos(), pitch.cos(), yaw.cos()
-    sr, sp, sy = roll.sin(), pitch.sin(), yaw.sin()
-    return torch.stack((
-        cr * cp * cy + sr * sp * sy,
-        sr * cp * cy - cr * sp * sy,
-        cr * sp * cy + sr * cp * sy,
-        cr * cp * sy - sr * sp * cy,
-    ), -1)
 
 
 def _masked_write(target, mask, value):
@@ -39,8 +28,11 @@ def _masked_write(target, mask, value):
 
 
 class DeviceCommand(Go2ArmManipLocoCommand):
+    supports_reset_selection = True
+
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
+        self._masked_autoreset = env.masked_autoreset
         for name in (
             "vel_command_b", "phase", "pitch_roll", "plan_raw", "previous_plan_raw", "feet_phase",
             "curr_ee_goal_cart", "curr_ee_goal_sphere", "curr_ee_goal_world", "ee_goal_quat_world",
@@ -52,24 +44,10 @@ class DeviceCommand(Go2ArmManipLocoCommand):
             if value is not None:
                 setattr(self, name, torch.from_numpy(value.copy()).to(env.device))
 
-        task = self._task_cfg
-        cmd, goal = task.command_config, task.goal_ee
-        self._velocity_bounds = self._tensor(cmd.vel_limit)
-        self._gait_thresholds = self._tensor(
-            (cmd.gait_x_threshold, cmd.gait_lateral_threshold, cmd.gait_yaw_threshold)
+        self.sampler = CommandSampler(
+            self._task_cfg, self._ctrl_dt, self._ee_underground_limit(), self._device, self._rng
         )
-        self._goal_bounds = self._tensor(
-            (goal.sphere_l_range, goal.sphere_phi_range, goal.sphere_theta_range)
-        ).T.contiguous()
-        self._orientation_bounds = self._tensor((goal.delta_orn_r, goal.delta_orn_p, goal.delta_orn_y)).T.contiguous()
-        self._default_orientation = self._tensor((goal.default_orn_roll, goal.arm_induced_pitch, 0.0))
-        self._default_quat = _euler_quat(self._default_orientation)
-        self._timing_bounds = self._tensor((goal.traj_time_range, goal.hold_time_range)).T.contiguous()
-        self._collision_bounds = self._tensor((goal.collision_lower_limits, goal.collision_upper_limits))
-        self._collision_fraction = torch.linspace(
-            0, 1, max(2, goal.num_collision_check_samples), device=self._device
-        )[None, None, :, None]
-        self._diagonal_feet = self._tensor((0.5, 0.0, 0.0, 0.5))
+        self._default_quat = euler_quat(self.sampler.default_orientation)
         self._world_ref = self._tensor((0.0, 0.0, self.reference_height))
         self._held_steps = np.iinfo(np.int32).max // 4
         self._velocity_step = self._sample_velocity_masked
@@ -113,12 +91,12 @@ class DeviceCommand(Go2ArmManipLocoCommand):
         self.pitch_roll.copy_(self._tensor(command))
 
     def set_velocity_command(self, command):
-        low, high = self._velocity_bounds.unbind()
+        low, high = self.sampler.velocity_bounds.unbind()
         self.vel_command_b.copy_(self._tensor(command).reshape(3).clamp(low, high))
 
     def enable_ee_hold(self):
         self._hold_ee_command = True
-        self.ee_goal_orn_euler.copy_(self._default_orientation)
+        self.ee_goal_orn_euler.copy_(self.sampler.default_orientation)
         self.ee_goal_orn_quat.copy_(self._default_quat)
 
     def _write_ee_goal_cart(self, cart):
@@ -184,7 +162,7 @@ class DeviceCommand(Go2ArmManipLocoCommand):
             cfg.command_config.vel_limit = [
                 np.clip(low - step, -limit, 0).tolist(), np.clip(high + step, 0, limit).tolist()
             ]
-            self._velocity_bounds.copy_(self._tensor(cfg.command_config.vel_limit))
+            self.sampler.velocity_bounds.copy_(self._tensor(cfg.command_config.vel_limit))
             self._expansion_count += 1
             print(
                 f"[curriculum] step {self._env.common_step_counter}: vel_limit -> "
@@ -192,18 +170,11 @@ class DeviceCommand(Go2ArmManipLocoCommand):
                 f"(expansion #{self._expansion_count}, batch mean {mean:.3f})"
             )
 
-    def _uniform(self, bounds, shape):
-        low, high = bounds.unbind()
-        return self._rng.random(shape) * (high - low) + low
-
     def _command_is_moving(self, commands):
-        moving = (commands[:, :3].abs() > 0.1).any(-1)
-        if self._task_cfg.asset.wheel_joint_names and self.phase is not None:
-            moving |= self._gait_is_active(commands)
-        return moving
+        return self.sampler.moving(commands[:, :3])
 
     def _gait_is_active(self, commands):
-        return (commands[:, :3].abs() > self._gait_thresholds).any(-1) & (self.gait_frequency > 0)
+        return self.sampler.gait_active(commands)
 
     def clock_inputs(self):
         phase = torch.where(self.vel_command_b.norm(dim=-1, keepdim=True) < 0.1, 0.25, self.feet_phase)
@@ -221,24 +192,18 @@ class DeviceCommand(Go2ArmManipLocoCommand):
 
     def _write_feet_phase(self, mask):
         if self.phase is not None:
-            _masked_write(self.feet_phase, mask, (self.phase[:, None] + self._diagonal_feet).remainder(1))
+            _masked_write(self.feet_phase, mask, (self.phase[:, None] + self.sampler.diagonal_feet).remainder(1))
 
     def _sample_velocity_masked(self, mask):
-        cfg = self._task_cfg.command_config
-        n = self.num_envs
-        command = self._uniform(self._velocity_bounds, (n, 3))
-        pure_x = getattr(cfg, "pure_x_command_prob", 0.0)
-        if pure_x:
-            forward = self._rng.random(n) < pure_x
-            command[:, 1:].masked_fill_(forward[:, None], 0)
-        moving = self._command_is_moving(command)
-        if cfg.zero_command_prob:
-            moving &= self._rng.random(n) >= cfg.zero_command_prob
-        _masked_write(self.vel_command_b, mask, command * moving[:, None])
+        velocity = self.sampler.velocity(self.num_envs, self.sampler.velocity_bounds)
+        _masked_write(self.vel_command_b, mask, velocity)
 
     def _resample_command(self, mask):
         if not self._hold_velocity_command:
-            self._velocity_step(mask)
+            if self._resetting and self._masked_autoreset:
+                self._sample_velocity_masked(mask)
+            else:
+                self._velocity_step(mask)
         if self._resetting:
             # Sensors are refreshed by UniLab before post_compute_reset.
             self._pending_ee_reset.logical_or_(mask)
@@ -257,7 +222,7 @@ class DeviceCommand(Go2ArmManipLocoCommand):
             self.phase.add_(cfg.ctrl_dt * self.gait_frequency).remainder_(1)
             if cfg.asset.wheel_joint_names:
                 self.phase.masked_fill_(~self._gait_is_active(self.vel_command_b), 0)
-            self.feet_phase.copy_((self.phase[:, None] + self._diagonal_feet).remainder(1))
+            self.feet_phase.copy_((self.phase[:, None] + self.sampler.diagonal_feet).remainder(1))
         if not self._hold_ee_command:
             self._arm_goal_timer.add_(1)
             self._start_trajectory(self._arm_goal_timer >= self._traj_total_steps, self._ee_goal_sphere)
@@ -267,35 +232,19 @@ class DeviceCommand(Go2ArmManipLocoCommand):
         if cfg.curriculum_config.enable:
             self._episode_steps.add_(1)
 
-    def _sample_device_goals(self, starts):
-        cfg = self._task_cfg.goal_ee
-        candidates = self._uniform(self._goal_bounds, (self.num_envs, max(1, cfg.num_resample_attempts), 3))
-        start = starts[:, None, None, :]
-        path = torch.lerp(start, candidates[:, :, None, :], self._collision_fraction)
-        cart = spherical_to_cartesian(path)
-        lower, upper = self._collision_bounds.unbind()
-        inside = ((cart > lower) & (cart < upper)).all(-1)
-        valid = ~(inside | (cart[..., 2] < self._ee_underground_limit())).any(-1)
-        # argmax selects the first safe candidate, with the original
-        # fallback to the last target when no path was found.
-        first = valid.to(torch.int32).argmax(-1).view(-1, 1, 1).expand(-1, 1, 3)
-        return torch.where(valid.any(-1, keepdim=True), candidates.gather(1, first).squeeze(1), starts)
-
     def _set_orientation(self, mask, *, held=False):
-        angles = self._default_orientation
+        angles = self.sampler.default_orientation
         if not held:
-            angles = angles + self._uniform(self._orientation_bounds, (self.num_envs, 3))
+            angles = self.sampler.orientation(self.num_envs)
         _masked_write(self.ee_goal_orn_euler, mask, angles)
-        _masked_write(self.ee_goal_orn_quat, mask, _euler_quat(angles))
+        _masked_write(self.ee_goal_orn_quat, mask, euler_quat(angles))
 
     def _start_trajectory(self, mask, starts):
         _masked_write(self._ee_start_sphere, mask, starts)
-        _masked_write(self._ee_goal_sphere, mask, self._sample_device_goals(starts))
-        timing = (self._uniform(self._timing_bounds, (self.num_envs, 2)) / self._ctrl_dt).round().int()
-        travel, hold = timing.unbind(-1)
-        travel = travel.clamp_min(1)
+        _masked_write(self._ee_goal_sphere, mask, self.sampler.goal(starts))
+        travel, total = self.sampler.timing(self.num_envs)
         _masked_write(self._traj_steps, mask, travel)
-        _masked_write(self._traj_total_steps, mask, travel + hold.clamp_min(0))
+        _masked_write(self._traj_total_steps, mask, total)
         self._arm_goal_timer.masked_fill_(mask, 0)
         self._set_orientation(mask)
 
@@ -330,7 +279,10 @@ class DeviceCommand(Go2ArmManipLocoCommand):
         _masked_write(self.curr_ee_goal_sphere, mask, initial)
         _masked_write(self.curr_ee_goal_cart, mask, position)
         mask.zero_()
-        self.post_compute()
+        if self._masked_autoreset:
+            self._publish_goals(*self._sensor(self._robot_data.root.names[:2]))
+        else:
+            self.post_compute()
 
     def post_compute(self):
         root, quat = self._sensor(self._robot_data.root.names[:2])
