@@ -2,9 +2,7 @@
 
 SharedWM 协调搭载 Airbot 机械臂的 Go2 四足机器人和 L1-W 轮足机器人的移动与操作，使其在全向移动的同时跟踪末端目标。共享可微世界模型支持**跨策略梯度传播**，使机械臂策略能根据末端跟踪效果，同时学习关节动作和发送给底盘的俯仰、横滚指令。训练支持 MuJoCo、MJWarp、MotrixSim 和 MtxWarp 四种物理后端。**单卡 RTX 5080，MJWarp 约 30 分钟完成 L1-W 的 20,000 轮训练。** [查看训练效率](#训练效率)
 
-
 [English](README.md) · [训练与回放](migration/README.md) · [工程结构](docs/README.md)
-
 
 ## 演示
 
@@ -23,6 +21,7 @@ SharedWM 协调搭载 Airbot 机械臂的 Go2 四足机器人和 L1-W 轮足机�
 | Go2 + Airbot · 四足 | L1-W + Airbot · 轮足 |
 | --- | --- |
 | [![Go2 低位前伸](docs/media/go2-low-reach.gif)](docs/media/go2-low-reach.gif) | [![L1-W 低位前伸](docs/media/l1w-low-reach.gif)](docs/media/l1w-low-reach.gif) |
+
 ## SharedWM 的工作原理
 
 - **全身控制。** 机械臂策略输出关节目标，并规划机身俯仰和横滚。底盘策略在同一控制步接收该规划和底盘速度指令，使机身在机械臂伸展时同步调整姿态。
@@ -46,23 +45,20 @@ Go2 和 L1-W 在四种后端上共用训练和回放接口。`--sim` 选择物�
 
 ## 训练效率
 
-**单卡 RTX 5080 使用 MJWarp，30 分 38 秒完成 L1-W 的 20,000 轮训练。** 两个策略从随机权重开始，使用 2,048 个并行环境，全程平均 **10.9 轮/秒**，约 **55,700 个真实环境步/秒**。
+**单卡 RTX 5080，30 分 38 秒完成 L1-W 的 20,000 轮训练。** MJWarp 使用 2,048 个环境，双策略从零开始，全程平均 10.9 轮/秒、55,700 个真实环境步/秒。
 
-![四种物理后端在 L1-W 训练中的端到端吞吐量](docs/media/backend-throughput.png)
+![L1-W 四后端在 2,048 和 4,096 个环境下的真实环境步/秒与训练轮/秒](docs/media/backend-throughput.png)
 
-| 后端 | 训练轮/秒 | 真实环境步/秒 |
-| --- | ---: | ---: |
-| MJWarp | 10.9 | 55,700 |
-| MtxWarp | 10.9 | 55,600 |
-| MotrixSim | 6.1 | 31,300 |
-| MuJoCo | 4.3 | 22,100 |
+| 后端 | 2,048 环境 · 步/秒 | 4,096 环境 · 步/秒 | 训练轮/秒（2,048 → 4,096） |
+| --- | ---: | ---: | ---: |
+| MtxWarp | 55,106 | 97,881 | 10.76 → 9.56 |
+| MJWarp | 54,775 | 97,693 | 10.70 → 9.54 |
+| MotrixSim | 30,214 | 42,327 | 5.90 → 4.13 |
+| MuJoCo | 21,934 | 26,201 | 4.28 → 2.56 |
 
-MJWarp 一行取 20,000 轮完整训练的全程均值。其余三行取同一台 Ryzen 7 9700X + RTX 5080 上各 100 轮 L1-W 短测的稳态吞吐量，短测设置 `OMP_NUM_THREADS=1` 并关闭终端面板。四次训练均使用 2,048 个环境，每轮更新世界模型 4 次，BPTT 想象步数为 32、批量为 512，随机种子为 1，关闭域随机化和动作延迟。
+短测均在 Ryzen 7 9700X + RTX 5080 上从零训练，跳过前 40 轮，取随后 96 轮的均值。步数按真实环境步计。
 
-
-- **GPU 采集。** MJWarp 和 MtxWarp 在 GPU 上执行策略推理、指令更新和奖励计算。任务配置允许时，MJWarp 也用 CUDA Graph 重放固定形状的环境重置。
-- **策略与世界模型更新。** MLP 使用 BF16、编译和 CUDA Graph 减少内核启动开销。运动学、奖励和回报使用 FP32。BPTT 将想象轨迹上的运动学和奖励计算合并为批量运算。
-- **数据传输。** 经验回放保存在学习设备上，训练指标异步回读。
+GPU 后端在设备上采集数据，训练端使用 BF16、编译和 CUDA Graph 加速更新，经验回放保存在学习设备上，指标异步回读。
 
 ## 快速开始
 
@@ -86,7 +82,8 @@ uv run legged-train --task go2 --cfg
 
 ## 训练
 
-训练使用`--task `选择机器人资产       `--sim `选择物理后端，并行环境数和训练轮数可自行设定。
+用 `--task` 选择机器人，`--sim` 选择物理后端。`algo.num_envs` 和 `algo.max_iterations` 分别设置并行环境数和训练轮数。
+
 ```bash
 uv run legged-train --task go2 --sim mujoco algo.num_envs=1024 algo.max_iterations=30000
 uv run --extra mjwarp legged-train --task l1w --sim mjwarp algo.num_envs=2048 algo.max_iterations=20000

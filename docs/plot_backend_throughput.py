@@ -9,37 +9,59 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def read_rates(path):
-    text = path.read_text(encoding="utf-8")
-    rows = re.findall(r"^\| (\w+) \| ([\d.]+) \| ([\d,]+) \|$", text, re.MULTILINE)
-    rates = {name: (float(iters), int(steps.replace(",", ""))) for name, iters, steps in rows}
-    assert set(rates) == {"MJWarp", "MtxWarp", "MotrixSim", "MuJoCo"}, path
-    iterations, steps = rates["MJWarp"]
-    assert re.search(rf"\*\*{re.escape(f'{iterations:.1f}')} (?:iterations/s|轮/秒)\*\*", text), path
-    assert re.search(rf"\*\*{steps:,} (?:real environment steps/s|个真实环境步/秒)\*\*", text), path
+    pattern = r"^\| (\w+) \| ([\d,]+) \| ([\d,]+) \| ([\d.]+) → ([\d.]+) \|$"
+    rows = re.findall(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
+    assert len(rows) == 4 and {row[0] for row in rows} == {"MJWarp", "MtxWarp", "MotrixSim", "MuJoCo"}, path
+    rates = {}
+    for name, small, large, it_small, it_large in rows:
+        steps = (int(small.replace(",", "")), int(large.replace(",", "")))
+        # Collection alternates between two and three real steps per environment.
+        for total, envs, iters in zip(steps, (2048, 4096), (it_small, it_large)):
+            assert abs(total / (envs * 2.5) - float(iters)) < 0.0051, (path, name)
+        rates[name] = (steps, (float(it_small), float(it_large)))
+    throughput_4096 = [steps[1] for steps, _ in rates.values()]
+    assert throughput_4096 == sorted(throughput_4096, reverse=True), path
     return rates
 
 
 def main():
     rates = read_rates(ROOT / "README.md")
     assert rates == read_rates(ROOT / "README_zh.md"), "README throughput tables differ"
-    fig, ax = plt.subplots(figsize=(8.3, 3.4), layout="constrained")
-    for i, (name, (iterations, steps)) in enumerate(rates.items()):
-        color = "#17675f" if name in {"MJWarp", "MtxWarp"} else "#54728b"
-        ax.barh(i, steps, height=0.55, color=color, zorder=3)
-        ax.text(steps + 850, i, f"{steps:,}  ·  {iterations:.1f} iter/s",
-                va="center", size=10, color="#243742")
-    ax.set_yticks(range(len(rates)), labels=list(rates))
-    ax.invert_yaxis()
-    ax.set_xlim(0, 72500)
-    ax.set_xticks([0, 15000, 30000, 45000, 60000], ["0", "15k", "30k", "45k", "60k"])
-    ax.set_xlabel("Real environment steps per second", loc="left", labelpad=8)
-    fig.suptitle("L1-W training throughput", x=0.02, ha="left", weight="bold", size=16)
-    ax.set_title("MJWarp averaged over 20,000 iterations   ·   Other backends measured at steady state",
-                 loc="left", fontsize=10, pad=10)
-    ax.spines[:].set_visible(False)
+    ink, muted, accent = "#182D3A", "#516B82", "#007B70"
+    fig, ax = plt.subplots(figsize=(9.8, 4.1))
+    fig.subplots_adjust(left=0.14, right=0.90, bottom=0.18, top=0.78)
+    fig.text(0.025, 0.89, "L1-W training throughput", size=19, weight="bold", color=ink)
+
+    for row, (steps, iterations) in enumerate(rates.values()):
+        ax.hlines(row, *steps, color="#9FBFBC", lw=3, zorder=2)
+        for idx, (step_rate, iter_rate) in enumerate(zip(steps, iterations)):
+            color = (muted, accent)[idx]
+            align = ("right", "left")[idx]
+            offset = (-9, 9)[idx]
+            label = ("2,048 envs", "4,096 envs")[idx] if row == 0 else None
+            ax.scatter(step_rate, row, s=65, color=("white", accent)[idx],
+                       edgecolor=color, linewidth=1.8, label=label, zorder=3)
+            ax.annotate(f"{step_rate / 1000:.1f}k", (step_rate, row), (offset, 2),
+                        textcoords="offset points", ha=align, va="bottom",
+                        fontsize=11, weight="bold", color=color)
+            ax.annotate(f"{iter_rate:.2f} iter/s", (step_rate, row), (offset, -2),
+                        textcoords="offset points", ha=align, va="top", fontsize=9, color=color)
+        ax.text(1.01, row, f"+{(steps[1] / steps[0] - 1):.0%}",
+                transform=ax.get_yaxis_transform(), va="center", color=ink, size=10)
+    ax.text(1.01, 1.02, "Gain", transform=ax.transAxes, color=muted, size=10)
+
+    ax.set(ylim=(len(rates) - 0.5, -0.5), xlim=(0, 114000))
+    ax.set_yticks(range(len(rates)), labels=list(rates), weight="bold", color=ink)
+    ax.set_xticks(range(0, 100001, 25000), ["0", "25k", "50k", "75k", "100k"])
+    ax.set_xlabel("Real environment steps/s", loc="left", color=ink, labelpad=7)
+    ax.tick_params(axis="x", colors=muted, labelsize=9)
     ax.tick_params(length=0, pad=7)
-    ax.grid(axis="x", color="#e4e9ea")
-    fig.savefig(ROOT / "docs/media/backend-throughput.png", dpi=180, bbox_inches="tight")
+    ax.spines[:].set_visible(False)
+    ax.grid(axis="x", color="#E4EAED", linewidth=0.8)
+    ax.set_axisbelow(True)
+    fig.legend(loc="upper right", bbox_to_anchor=(0.98, 0.97), ncol=2, frameon=False,
+               handletextpad=0.25, columnspacing=0.9, labelcolor=ink)
+    fig.savefig(ROOT / "docs/media/backend-throughput.png", dpi=180, facecolor="white")
     plt.close(fig)
 
 

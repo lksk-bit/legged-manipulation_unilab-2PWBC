@@ -45,22 +45,20 @@ The launcher selects the matching extra automatically. With `uv run`, pass the e
 
 ## Training efficiency
 
-**One RTX 5080 trained L1-W for 20,000 iterations with MJWarp in 30 min 38 s.** Both policies started from random weights. With 2,048 parallel environments, the run averaged **10.9 iterations/s** and **55,700 real environment steps/s**.
+**One RTX 5080 trained L1-W for 20,000 iterations in 30 min 38 s.** With 2,048 MJWarp environments and both policies trained from scratch, the full run averaged 10.9 iterations/s and 55,700 real environment steps/s.
 
-![End-to-end L1-W training throughput across four physics backends](docs/media/backend-throughput.png)
+![L1-W real environment steps/s and training iterations/s across four backends with 2,048 and 4,096 environments](docs/media/backend-throughput.png)
 
-| Backend | Training iterations/s | Real environment steps/s |
-| --- | ---: | ---: |
-| MJWarp | 10.9 | 55,700 |
-| MtxWarp | 10.9 | 55,600 |
-| MotrixSim | 6.1 | 31,300 |
-| MuJoCo | 4.3 | 22,100 |
+| Backend | 2,048 envs · steps/s | 4,096 envs · steps/s | Iterations/s (2,048 → 4,096) |
+| --- | ---: | ---: | ---: |
+| MtxWarp | 55,106 | 97,881 | 10.76 → 9.56 |
+| MJWarp | 54,775 | 97,693 | 10.70 → 9.54 |
+| MotrixSim | 30,214 | 42,327 | 5.90 → 4.13 |
+| MuJoCo | 21,934 | 26,201 | 4.28 → 2.56 |
 
-The MJWarp row reports the average over the full 20,000-iteration run. The other three rows report steady-state throughput from 100-iteration L1-W runs on the same Ryzen 7 9700X and RTX 5080, with `OMP_NUM_THREADS=1` and the terminal panel disabled. All four runs used 2,048 environments, four world-model updates per iteration, a 32-step BPTT horizon, a batch size of 512 and seed 1. Domain randomization and action delay were disabled.
+All short runs trained from scratch on a Ryzen 7 9700X and RTX 5080. Rates cover 96 iterations after 40 warm-up iterations. Steps count real environment transitions.
 
-- **GPU collection.** MJWarp and MtxWarp keep policy inference, commands and rewards on the GPU. MJWarp also replays fixed-shape resets with CUDA Graphs when supported by the task configuration.
-- **Policy and world-model updates.** Compiled BF16 MLPs and CUDA Graphs reduce kernel launch overhead. Kinematics, rewards and returns use FP32. BPTT batches kinematics and reward evaluation across the imagined trajectory.
-- **Data movement.** Replay stays on the learner device and training metrics are copied back asynchronously.
+GPU backends collect on-device. Training uses compiled BF16 networks, CUDA Graphs, on-device replay and asynchronous metrics.
 
 ## Quick start
 
