@@ -51,12 +51,12 @@ The launcher selects the matching extra automatically. With `uv run`, pass the e
 
 | Backend | Training iterations/s | Real environment steps/s |
 | --- | ---: | ---: |
-| MJWarp | 10.8 | 55,300 |
+| MJWarp | 10.9 | 55,700 |
 | MtxWarp | 10.9 | 55,600 |
 | MotrixSim | 6.1 | 31,300 |
 | MuJoCo | 4.3 | 22,100 |
 
-The table summarizes short L1-W runs on the same Ryzen 7 9700X and RTX 5080. Each used 2,048 environments, four world-model updates per iteration, a 32-step BPTT horizon, a batch size of 512, seed 1 and `OMP_NUM_THREADS=1`. Domain randomization, action delay and the terminal panel were disabled.
+The MJWarp row reports the average over the full 20,000-iteration run. The other three rows report steady-state throughput from 100-iteration L1-W runs on the same Ryzen 7 9700X and RTX 5080, with `OMP_NUM_THREADS=1` and the terminal panel disabled. All four runs used 2,048 environments, four world-model updates per iteration, a 32-step BPTT horizon, a batch size of 512 and seed 1. Domain randomization and action delay were disabled.
 
 - **GPU collection.** MJWarp and MtxWarp keep policy inference, commands and rewards on the GPU. MJWarp also replays fixed-shape resets with CUDA Graphs when supported by the task configuration.
 - **Policy and world-model updates.** Compiled BF16 MLPs and CUDA Graphs reduce kernel launch overhead. Kinematics, rewards and returns use FP32. BPTT batches kinematics and reward evaluation across the imagined trajectory.
