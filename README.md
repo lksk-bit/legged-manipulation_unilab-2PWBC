@@ -1,6 +1,6 @@
-# 2PWBC · Whole-Body Control on UniLab
+# Whole-Body Control for Loco-Manipulation on UniLab
 
-**2PWBC (2 Policy Whole-Body Control)** lets the Go2 quadruped and the L1-W wheeled quadruped track end-effector targets with their Airbot arms while moving in any planar direction. The locomotion and arm policies train through a shared differentiable world model (WM) using backpropagation through time (BPTT). Training supports MuJoCo, MJWarp, MotrixSim and MtxWarp. **With MJWarp, one RTX 5080 completes 20,000 L1-W training iterations in about 30 minutes.** [See training efficiency](#training-efficiency)
+The Go2 quadruped and the L1-W wheeled quadruped coordinate base motion with their Airbot arms to track end-effector targets while moving in any planar direction. The locomotion and arm policies train through a shared differentiable world model (WM) using backpropagation through time (BPTT). Training supports MuJoCo, MJWarp, MotrixSim and MtxWarp. **With MJWarp, one RTX 5080 completes 20,000 L1-W training iterations in about 30 minutes.** [See training efficiency](#training-efficiency)
 
 [简体中文](README_zh.md) · [Training and playback](migration/README.md) · [Project layout](docs/README.md)
 

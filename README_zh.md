@@ -1,6 +1,6 @@
-# 2PWBC · 基于 UniLab 的全身控制
+# 基于 UniLab 的全身控制移动操作
 
-**2PWBC（2 Policy Whole-Body Control，双策略全身控制）**协调搭载 Airbot 机械臂的 Go2 四足机器人和 L1-W 轮足机器人的移动与操作，使其在全向移动的同时跟踪末端目标。底盘和机械臂策略共享一个可微世界模型（WM），通过时间反向传播（BPTT）训练。支持Mujoco、MJWarp、MotrixSim、MtxWarp等四种物理后端进行训练。**单卡 RTX 5080，MJWarp 约 30 分钟完成 L1-W 的 20,000 轮训练。** [查看训练效率](#训练效率)
+协调搭载 Airbot 机械臂的 Go2 四足机器人和 L1-W 轮足机器人的移动与操作，使其在全向移动的同时跟踪末端目标。底盘和机械臂策略共享一个可微世界模型（WM），通过时间反向传播（BPTT）训练。支持Mujoco、MJWarp、MotrixSim、MtxWarp等四种物理后端进行训练。**单卡 RTX 5080，MJWarp 约 30 分钟完成 L1-W 的 20,000 轮训练。** [查看训练效率](#训练效率)
 
 
 [English](README.md) · [训练与回放](migration/README.md) · [工程结构](docs/README.md)
