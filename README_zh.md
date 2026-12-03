@@ -1,8 +1,10 @@
 # 2PWBC · 基于 UniLab 的全身控制
 
-**2PWBC（2 Policy Whole-Body Control，双策略全身控制）**协调搭载 Airbot 机械臂的 Go2 四足机器人和 L1-W 轮足机器人的移动与操作，使其在 MuJoCo 中全向移动的同时跟踪末端目标。底盘和机械臂策略共享一个可微世界模型（WM），通过时间反向传播（BPTT）训练。
+**2PWBC（2 Policy Whole-Body Control，双策略全身控制）**协调搭载 Airbot 机械臂的 Go2 四足机器人和 L1-W 轮足机器人的移动与操作，使其在全向移动的同时跟踪末端目标。底盘和机械臂策略共享一个可微世界模型（WM），通过时间反向传播（BPTT）训练。支持Mujoco、MJWarp、MotrixSim、MtxWarp等四种物理后端进行训练。**单卡 RTX 5080，MJWarp 约 30 分钟完成 L1-W 的 20,000 轮训练。** [查看训练效率](#训练效率)
+
 
 [English](README.md) · [训练与回放](migration/README.md) · [工程结构](docs/README.md)
+
 
 ## 演示
 
@@ -21,57 +23,94 @@
 | Go2 + Airbot · 四足 | L1-W + Airbot · 轮足 |
 | --- | --- |
 | [![Go2 低位前伸](docs/media/go2-low-reach.gif)](docs/media/go2-low-reach.gif) | [![L1-W 低位前伸](docs/media/l1w-low-reach.gif)](docs/media/l1w-low-reach.gif) |
-| 最大前伸 **63.6 cm**，最低离地 **3.1 cm** | 最大前伸 **63.0 cm**，最低离地 **5.3 cm** |
-
-Go2 沿用原演示的 权重，即 11 月 24 日训练的 `model_34999.pt`。L1-W 使用 11 月 25 日训练的 权重 `model_34999.pt`。
-
 ## 2PWBC 的工作原理
 
 - **全身控制。** 机械臂策略输出关节目标，并规划机身俯仰和横滚。底盘策略在同一控制步接收该规划和底盘速度指令，使机身在机械臂伸展时同步调整姿态。
-- **可微世界模型。** 动力学模型从 MuJoCo 轨迹中学习底盘和关节如何响应控制目标，用于联合展开两个策略，并沿预测轨迹计算移动与末端跟踪奖励。
+- **可微世界模型。** 动力学模型从仿真轨迹中学习底盘和关节如何响应控制目标，用于联合展开两个策略，并沿预测轨迹计算移动与末端跟踪奖励。
 - **BPTT。** 多步回报的梯度沿预测状态与两个策略之间的耦合关系反向传播，让机械臂策略学到其机身姿态规划对后续移动与末端跟踪的影响。
+
+L1-W 在腿和机械臂的关节位置目标之外增加四个轮速目标，并使用随速度指令启停的步态时钟。
+
+## 仿真后端
+
+Go2 和 L1-W 在四种后端上共用训练和回放接口。`--sim` 选择物理引擎。使用 CPU 物理后端时，世界模型和两个策略仍可在 GPU 上训练。
+
+| 物理后端 | 物理仿真设备 | 训练参数 | uv 依赖 |
+| --- | --- | --- | --- |
+| MuJoCo | CPU | `--sim mujoco`（默认） | 基础安装 |
+| MJWarp | NVIDIA GPU | `--sim mjwarp` | `--extra mjwarp` |
+| MotrixSim | CPU | `--sim motrix` | `--extra motrix` |
+| MtxWarp | NVIDIA GPU，Linux x86-64 | `--sim mtxwarp` | `--extra mtxwarp` |
+
+训练脚本会自动选择对应依赖。直接使用 `uv run` 时，把 extra 写在命令名前。各后端的接触和域随机化配置见[训练指南](migration/README.md)。
+
+## 训练效率
+
+**单卡 RTX 5080 使用 MJWarp，30 分 38 秒完成 L1-W 的 20,000 轮训练。** 两个策略从随机权重开始，使用 2,048 个并行环境，全程平均 **10.9 轮/秒**，约 **55,700 个真实环境步/秒**。
+
+![四种物理后端在 L1-W 训练中的端到端吞吐量](docs/media/backend-throughput.png)
+
+| 后端 | 训练轮/秒 | 真实环境步/秒 |
+| --- | ---: | ---: |
+| MJWarp | 10.8 | 55,300 |
+| MtxWarp | 10.9 | 55,600 |
+| MotrixSim | 6.1 | 31,300 |
+| MuJoCo | 4.3 | 22,100 |
+
+表中数据来自同一台 Ryzen 7 9700X + RTX 5080 上分别运行的 L1-W 短测。每次使用 2,048 个环境，每轮更新世界模型 4 次，BPTT 想象步数为 32、批量为 512，固定随机种子为 1、`OMP_NUM_THREADS=1`，关闭域随机化、动作延迟和终端面板。
+
+
+- **GPU 采集。** MJWarp 和 MtxWarp 在 GPU 上执行策略推理、指令更新和奖励计算。任务配置允许时，MJWarp 也用 CUDA Graph 重放固定形状的环境重置。
+- **策略与世界模型更新。** MLP 使用 BF16、编译和 CUDA Graph 减少内核启动开销。运动学、奖励和回报使用 FP32。BPTT 将想象轨迹上的运动学和奖励计算合并为批量运算。
+- **数据传输。** 经验回放保存在学习设备上，训练指标异步回读。
 
 ## 快速开始
 
-在 Linux 上安装 [uv](https://docs.astral.sh/uv/) 和 Python 3.11–3.13，然后在仓库根目录执行：
+在 Linux 上准备好 [uv](https://docs.astral.sh/uv/) 和 Python 3.11–3.13 后，在仓库根目录按所用后端任选一条安装命令。MuJoCo 包含在基础依赖中，其他后端通过 `--extra` 安装。
 
 ```bash
-uv sync
+uv sync                  # MuJoCo（CPU，默认）
+uv sync --extra mjwarp   # MJWarp（NVIDIA GPU）
+uv sync --extra motrix   # MotrixSim（CPU）
+uv sync --extra mtxwarp  # MtxWarp（NVIDIA GPU）
+```
+
+安装后可检查资产和任务配置。以下以 Go2 和默认的 MuJoCo 后端为例。
+
+```bash
 uv run legged-assets
 uv run legged-train --task go2 --cfg
 ```
 
 资产命令会输出随项目提供的机器人模型缓存目录。配置检查会打印解析后的 Go2 参数并退出。用 `--task l1w` 可检查 L1-W 的配置。
 
-已有兼容权重时，将 `RUN` 设为 checkpoint 文件路径或所在的运行目录，再打开 MuJoCo 查看器：
-
-```bash
-uv run 2pwbc-play --run "${RUN}" --device cpu
-```
-
-传入运行目录时，回放默认选用编号最大的 `model_*.pt`。要选择指定迭代，请直接传入对应的权重文件。回放会从所选权重恢复机器人配置。上下方向键控制前后，左右方向键控制转向，`7`/`8` 控制横移。`U`/`J`、`H`/`K`、`Y`/`O` 分别沿三个轴移动末端目标。加 `--no-keyboard` 可改用任务自动采样的指令。
-
 ## 训练
 
-两个 Actor 从随机权重开始训练。首次采集就由机械臂 Planner 向底盘发送俯仰和横滚指令。两个数字依次为并行环境数和训练轮数。
-
+训练使用`--task `选择机器人资产       `--sim `选择物理后端，并行环境数和训练轮数可自行设定。
 ```bash
-bash train_2pwbc.sh --task go2 1024 30000
-bash train_2pwbc.sh --task l1w --sim mjwarp 2048 30000
+uv run legged-train --task go2 --sim mujoco algo.num_envs=1024 algo.max_iterations=30000
+uv run --extra mjwarp legged-train --task l1w --sim mjwarp algo.num_envs=2048 algo.max_iterations=20000
 ```
 
-以下参数可加在训练命令末尾。
+仓库提供简化训练脚本，20k 示例的等价脚本命令为 `bash train_2pwbc.sh --task l1w --sim mjwarp 2048 20000`，两个数字依次为并行环境数和训练轮数。域随机化和随机动作延迟默认关闭。如需同时开启，在命令末尾追加 `env.domain_rand.enabled=true env.domain_rand.randomize_action_delay=true`。续训和 TensorBoard 用法见[训练指南](migration/README.md)。
 
-- `env.domain_rand.enabled=true` 开启域随机化（默认关闭）。
-- `env.domain_rand.randomize_action_delay=true` 开启随机动作延迟（默认关闭，需开启域随机化）。
+## 评估与视频录制
 
-- **L1-W** 在腿和机械臂的关节位置目标之外增加四个轮速目标，并使用随速度指令启停的步态时钟。
+完成上述 L1-W 训练后，在仓库根目录执行以下命令。回放默认取最新运行目录中编号最大的权重，在 MuJoCo 中进行评估。`RUN` 也可以直接指定某个运行目录或 `model_*.pt` 文件。
 
-续训、权重兼容和 TensorBoard 用法见[训练指南](migration/README.md)。
+```bash
+RUN=logs/2pwbc-mjwarp/L1WArmManipLoco
+uv run 2pwbc-play --run "$RUN" --sim mujoco --device cpu
+```
 
-训练脚本支持用 `--sim mjwarp` 在 NVIDIA GPU 上运行物理仿真。脚本会同步 MJWarp 可选依赖，日志写入 `logs/2pwbc-mjwarp/`。[MJWarp 训练和回放指令](migration/README.md#mjwarp)
+↑/↓ 增减前进速度，←/→ 调整转向，`7`/`8` 横移，Enter 停车。`U`/`J`、`H`/`K`、`Y`/`O` 分别沿 x、y、z 轴增量调整末端目标。加 `--no-keyboard` 可改用任务自动采样指令，也可直接运行 `uv run legged-eval --run "$RUN" --sim mujoco training.device=cpu`。评估上述 Go2 训练时，设置 `RUN=logs/2pwbc-mujoco/Go2ArmManipLoco`。
 
-Go2 和 L1-W 也支持 `--sim motrix`（CPU 物理）和 `--sim mtxwarp`（CUDA 物理）。[MotrixSim 和 MtxWarp 训练及回放指令](migration/README.md#motrixsim-和-mtxwarp)
+以下命令把 10 秒自动采样指令的回放录制为 MP4。在 Linux 上通过 EGL 离屏渲染，视频编码器由 uv 按需提供。
+
+```bash
+MUJOCO_GL=egl uv run --with imageio-ffmpeg 2pwbc-play --run "$RUN" --sim mujoco --device cpu \
+  --record videos/rollout.mp4 --duration 10
+```
 
 ## 修改任务或控制器
 

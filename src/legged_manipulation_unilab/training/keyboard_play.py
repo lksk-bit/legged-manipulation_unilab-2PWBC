@@ -5,6 +5,8 @@ from __future__ import annotations
 import tempfile
 import time
 from collections import deque
+from contextlib import closing
+from pathlib import Path
 from threading import Lock
 from typing import Any
 
@@ -314,6 +316,45 @@ def _viewer_overlays(command: Go2ArmManipLocoCommand, data: Any) -> list[DebugPr
             )
         )
     return overlays
+
+
+def record_rollout(session: Any, path: Path, duration: float) -> None:
+    """Record the sampled-command playback at one frame per policy control step."""
+    import mujoco
+
+    try:
+        from imageio_ffmpeg import write_frames
+    except ImportError as exc:
+        raise RuntimeError("Record with uv run --with imageio-ffmpeg 2pwbc-play ...") from exc
+
+    env = session.env
+    env.set_autoreset(False)
+    disable_play_terminations(env)
+    session.reset()
+    model = _load_viewer_model(env)
+    data = mujoco.MjData(model)
+    camera = mujoco.MjvCamera()
+    camera.distance, camera.azimuth, camera.elevation = 1.8, 115, -18
+    controls = PlaybackControls()
+    dt = float(env.cfg.ctrl_dt)
+    frames = max(1, round(duration / dt))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        torch.inference_mode(),
+        mujoco.Renderer(model, height=480, width=640) as renderer,
+        closing(write_frames(str(path), (640, 480), fps=1 / dt, codec="libx264")) as writer,
+    ):
+        writer.send(None)
+        for _ in range(frames):
+            session.advance(controls)
+            state = session.physics_state()[0].astype(np.float64)
+            mujoco.mj_setState(model, data, state, mujoco.mjtState.mjSTATE_FULLPHYSICS)
+            mujoco.mj_forward(model, data)
+            camera.lookat[:] = session.data.root_link_pos_w[0]
+            renderer.update_scene(data, camera=camera)
+            append_debug_primitives(renderer.scene, [_viewer_overlays(session.command, session.data)])
+            writer.send(renderer.render())
+    print(f"Recorded {frames} frames ({frames * dt:.2f} s) to {path}")
 
 
 def run_keyboard_viewer(session: Any, cfg: DictConfig, *, keyboard: bool = True) -> None:

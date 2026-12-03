@@ -1,10 +1,10 @@
 # 2PWBC · Whole-Body Control on UniLab
 
-**2PWBC (2 Policy Whole-Body Control)** coordinates locomotion and manipulation for Go2 and L1-W robots equipped with Airbot arms. In MuJoCo, the robots track end-effector targets while moving in any planar direction. The locomotion and arm policies learn through a shared differentiable world model (WM) using backpropagation through time (BPTT).
+**2PWBC (2 Policy Whole-Body Control)** lets the Go2 quadruped and the L1-W wheeled quadruped track end-effector targets with their Airbot arms while moving in any planar direction. The locomotion and arm policies train through a shared differentiable world model (WM) using backpropagation through time (BPTT). Training supports MuJoCo, MJWarp, MotrixSim and MtxWarp. **With MJWarp, one RTX 5080 completes 20,000 L1-W training iterations in about 30 minutes.** [See training efficiency](#training-efficiency)
 
 [简体中文](README_zh.md) · [Training and playback](migration/README.md) · [Project layout](docs/README.md)
 
-## demonstrations
+## Demonstrations
 
 The same command sequence runs on both robots in MuJoCo. Each robot moves forward and backward, strafes in both directions, and turns left and right while tracking a continuous tool trajectory in the robot's heading-aligned frame. The arm sweeps side to side and makes three forward-and-down reaches during each run. The amber dot marks the target, the cyan dot marks the measured tool position, and the blue arrow shows the commanded planar motion. White floor dots trace the actual base path.
 
@@ -21,57 +21,95 @@ Both robots reach forward, sweep close to the floor, and lift the tool back up. 
 | Go2 + Airbot · Quadruped | L1-W + Airbot · Wheel-legged |
 | --- | --- |
 | [![Go2 low forward reach](docs/media/go2-low-reach.gif)](docs/media/go2-low-reach.gif) | [![L1-W low forward reach](docs/media/l1w-low-reach.gif)](docs/media/l1w-low-reach.gif) |
-| Max reach **63.6 cm**, min height **3.1 cm** | Max reach **63.0 cm**, min height **5.3 cm** |
-
-Go2 uses the original demo’s checkpoint (`model_34999.pt` from the November 24 run). L1-W uses the `model_34999.pt` from the November 25 run.
 
 ## How 2PWBC works
 
 - **Whole-body control.** The arm policy produces arm joint targets and plans body pitch and roll. The locomotion policy takes that plan in the same control step, alongside the commanded base velocity, so the base can adjust its posture as the arm reaches.
-- **Differentiable world model.** A learned dynamics model fits MuJoCo trajectories and predicts how the base and joints respond to control targets. It rolls the two policies forward together and evaluates locomotion and end-effector tracking rewards along the predicted trajectory.
+- **Differentiable world model.** A learned dynamics model fits trajectories from the physics backend and predicts how the base and joints respond to control targets. It rolls the two policies forward together and evaluates locomotion and end-effector tracking rewards along the predicted trajectory.
 - **BPTT.** Gradients from the multi-step return flow backward through the predicted states and the policy coupling. This lets the arm policy learn how its body plan affects future locomotion and end-effector tracking.
+
+L1-W adds four wheel velocity targets to the leg and arm position targets and uses a command-gated gait clock.
+
+## Simulation backends
+
+Go2 and L1-W share the same training and playback interfaces across all four backends. `--sim` selects the physics engine. The world model and both policies can train on CUDA even when physics runs on the CPU.
+
+| Physics backend | Physics device | Training flag | uv dependency |
+| --- | --- | --- | --- |
+| MuJoCo | CPU | `--sim mujoco` (default) | Base installation |
+| MJWarp | NVIDIA GPU | `--sim mjwarp` | `--extra mjwarp` |
+| MotrixSim | CPU | `--sim motrix` | `--extra motrix` |
+| MtxWarp | NVIDIA GPU, Linux x86-64 | `--sim mtxwarp` | `--extra mtxwarp` |
+
+The launcher selects the matching extra automatically. With `uv run`, pass the extra before the command. Backend-specific contact and domain randomization settings are documented in the [training guide](migration/README.md).
+
+## Training efficiency
+
+**One RTX 5080 trained L1-W for 20,000 iterations with MJWarp in 30 min 38 s.** Both policies started from random weights. With 2,048 parallel environments, the run averaged **10.9 iterations/s** and **55,700 real environment steps/s**.
+
+![End-to-end L1-W training throughput across four physics backends](docs/media/backend-throughput.png)
+
+| Backend | Training iterations/s | Real environment steps/s |
+| --- | ---: | ---: |
+| MJWarp | 10.8 | 55,300 |
+| MtxWarp | 10.9 | 55,600 |
+| MotrixSim | 6.1 | 31,300 |
+| MuJoCo | 4.3 | 22,100 |
+
+The table summarizes short L1-W runs on the same Ryzen 7 9700X and RTX 5080. Each used 2,048 environments, four world-model updates per iteration, a 32-step BPTT horizon, a batch size of 512, seed 1 and `OMP_NUM_THREADS=1`. Domain randomization, action delay and the terminal panel were disabled.
+
+- **GPU collection.** MJWarp and MtxWarp keep policy inference, commands and rewards on the GPU. MJWarp also replays fixed-shape resets with CUDA Graphs when supported by the task configuration.
+- **Policy and world-model updates.** Compiled BF16 MLPs and CUDA Graphs reduce kernel launch overhead. Kinematics, rewards and returns use FP32. BPTT batches kinematics and reward evaluation across the imagined trajectory.
+- **Data movement.** Replay stays on the learner device and training metrics are copied back asynchronously.
 
 ## Quick start
 
-From the repository root on Linux, with [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13:
+On Linux with [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13, run one install command from the repository root for your physics backend. MuJoCo is included in the base dependencies. Use `--extra` to install another backend.
 
 ```bash
-uv sync
+uv sync                  # MuJoCo (CPU, default)
+uv sync --extra mjwarp   # MJWarp (NVIDIA GPU)
+uv sync --extra motrix   # MotrixSim (CPU)
+uv sync --extra mtxwarp  # MtxWarp (NVIDIA GPU)
+```
+
+Then check the assets and task configuration. This example uses Go2 with the default MuJoCo backend.
+
+```bash
 uv run legged-assets
 uv run legged-train --task go2 --cfg
 ```
 
 The asset command prints the cache directory for the bundled robot models. The config check prints the resolved Go2 settings and exits. Use `--task l1w` to check the L1-W configuration.
 
-If you already have a compatible checkpoint, set `RUN` to its file path or enclosing run directory and open the MuJoCo viewer:
-
-```bash
-uv run 2pwbc-play --run "${RUN}" --device cpu
-```
-
-When you pass a run directory, playback selects the highest-numbered `model_*.pt` by default. Pass a specific checkpoint file to select an exact iteration. Playback restores the robot configuration from the selected checkpoint. Use the up/down arrows for forward/backward, left/right arrows to turn, and `7`/`8` to strafe. `U`/`J`, `H`/`K`, and `Y`/`O` move the tool target along its three axes. Use `--no-keyboard` to run with sampled task commands.
-
 ## Training
 
-Both actors start from random weights. The arm planner supplies pitch and roll commands to the locomotion actor from the first collection step. The two numbers select the environment count and the number of updates.
+Use `--task` to select the robot and `--sim` to select the physics backend. Set `algo.num_envs` to the number of parallel environments and `algo.max_iterations` to the number of training iterations.
 
 ```bash
-bash train_2pwbc.sh --task go2 1024 30000
-bash train_2pwbc.sh --task l1w --sim mjwarp 2048 30000
+uv run legged-train --task go2 --sim mujoco algo.num_envs=1024 algo.max_iterations=30000
+uv run --extra mjwarp legged-train --task l1w --sim mjwarp algo.num_envs=2048 algo.max_iterations=20000
 ```
 
-Pass `--sim mjwarp` for NVIDIA GPU physics. The launcher installs the optional MJWarp dependencies and writes runs to `logs/2pwbc-mjwarp/`. For direct training or playback, use `uv run --extra mjwarp` with the corresponding command. See the [training guide](migration/README.md#mjwarp) for examples.
+The equivalent launcher for the 20k run is `bash train_2pwbc.sh --task l1w --sim mjwarp 2048 20000`. The two numbers select the environment count and training iterations. Domain randomization and random action delay default to off. To enable both, append `env.domain_rand.enabled=true env.domain_rand.randomize_action_delay=true`. For resuming and TensorBoard, see the [training guide](migration/README.md).
 
-Both tasks also support `--sim motrix` for MotrixSim CPU physics and `--sim mtxwarp` for MotrixSim CUDA physics. [Training and playback commands](migration/README.md#motrixsim-和-mtxwarp)
+## Evaluation and video recording
 
-Append these overrides to the training command.
+After training L1-W, run the following commands from the repository root to open the MuJoCo viewer. Playback selects the highest-numbered checkpoint in the latest run. You can also set `RUN` to a specific run directory or a `model_*.pt` file.
 
-- `env.domain_rand.enabled=true` enables domain randomization (default `false`).
-- `env.domain_rand.randomize_action_delay=true` enables random action delay (default `false`; requires DR).
+```bash
+RUN=logs/2pwbc-mjwarp/L1WArmManipLoco
+uv run 2pwbc-play --run "$RUN" --sim mujoco --device cpu
+```
 
-- **L1-W** adds four wheel velocity targets to the leg and arm position targets and uses a command-gated gait clock.
+Use ↑/↓ for forward/backward, ←/→ to turn, `7`/`8` to strafe and Enter to stop. `U`/`J`, `H`/`K` and `Y`/`O` nudge the tool target along x, y and z. Add `--no-keyboard` for sampled task commands or run `uv run legged-eval --run "$RUN" --sim mujoco training.device=cpu`. For the Go2 training example, use `RUN=logs/2pwbc-mujoco/Go2ArmManipLoco`.
 
-See the [training guide](migration/README.md) for resuming a run, checkpoint compatibility, and TensorBoard.
+Record 10 seconds of sampled commands to an MP4. The Linux command below uses EGL for offscreen rendering and adds the video encoder for this invocation.
+
+```bash
+MUJOCO_GL=egl uv run --with imageio-ffmpeg 2pwbc-play --run "$RUN" --sim mujoco --device cpu \
+  --record videos/rollout.mp4 --duration 10
+```
 
 ## Change the task or controller
 

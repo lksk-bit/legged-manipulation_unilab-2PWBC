@@ -61,7 +61,22 @@ def test_wm_playback_selects_checkpoint(interface, sim, tmp_path, monkeypatch):
         )
     else:
         interactive_main(["--run", str(run), "--device", "cpu", *flags])
-    assert calls == [((run / "model_10.pt", "cpu", 1.0), {"keyboard": True, "sim": sim})]
+    options = {"keyboard": True, "sim": sim}
+    if interface == "2pwbc-play":
+        options.update(record=None, duration=10.0)
+    assert calls == [((run / "model_10.pt", "cpu", 1.0), options)]
+
+
+def test_play_records_selected_checkpoint(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "model_99.pt"
+    checkpoint.touch()
+    video = tmp_path / "rollout.mp4"
+    calls = []
+    monkeypatch.setattr(wbc2p, "play", lambda *args, **kwargs: calls.append((args, kwargs)))
+    interactive_main(["--run", str(checkpoint), "--record", str(video), "--duration", "2.5"])
+    [(args, options)] = calls
+    assert args[0] == checkpoint
+    assert (options["record"], options["duration"]) == (video, 2.5)
 
 
 def test_wm_identity_and_backend_are_fixed():

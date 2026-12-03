@@ -814,8 +814,11 @@ class PolicySession:
         return self.env.get_physics_state_snapshot()
 
 
-def play(path, device=None, speed=1.0, *, keyboard=True, sim=None):
-    from legged_manipulation_unilab.training.keyboard_play import run_keyboard_viewer
+def play(path, device=None, speed=1.0, *, keyboard=True, sim=None, record=None, duration=10.0):
+    from legged_manipulation_unilab.training.keyboard_play import (
+        record_rollout,
+        run_keyboard_viewer,
+    )
 
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     ckpt = load_checkpoint(path, "cpu")
@@ -854,6 +857,10 @@ def play(path, device=None, speed=1.0, *, keyboard=True, sim=None):
         ).to(device)
         policy.leg.load_state_dict(ckpt["modules"]["leg_actor"])
         policy.arm.load_state_dict(ckpt["modules"]["arm_actor"])
-        run_keyboard_viewer(PolicySession(env, policy.eval()), cfg, keyboard=keyboard)
+        session = PolicySession(env, policy.eval())
+        if record is None:
+            run_keyboard_viewer(session, cfg, keyboard=keyboard)
+        else:
+            record_rollout(session, record, duration)
     finally:
         env.close()
