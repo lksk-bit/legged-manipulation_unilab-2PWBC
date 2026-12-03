@@ -1,6 +1,6 @@
-# Whole-Body Control for Loco-Manipulation on UniLab
+# Learning Whole-Body Loco-Manipulation with a Shared Differentiable World Model on UniLab
 
-The Go2 quadruped and the L1-W wheeled quadruped coordinate base motion with their Airbot arms to track end-effector targets while moving in any planar direction. The locomotion and arm policies train through a shared differentiable world model (WM) using backpropagation through time (BPTT). Training supports MuJoCo, MJWarp, MotrixSim and MtxWarp. **With MJWarp, one RTX 5080 completes 20,000 L1-W training iterations in about 30 minutes.** [See training efficiency](#training-efficiency)
+SharedWM coordinates locomotion and arm motion on the Go2 quadruped and the L1-W wheeled quadruped. Both robots use an Airbot arm to track end-effector targets while moving in any planar direction. Through **cross-policy gradient propagation** in a shared differentiable world model, the arm policy learns how to move its joints and what body pitch and roll to request from the locomotion policy. Training supports MuJoCo, MJWarp, MotrixSim and MtxWarp. **With MJWarp, one RTX 5080 completes 20,000 L1-W training iterations in about 30 minutes.** [See training efficiency](#training-efficiency)
 
 [简体中文](README_zh.md) · [Training and playback](migration/README.md) · [Project layout](docs/README.md)
 
@@ -22,11 +22,11 @@ Both robots reach forward, sweep close to the floor, and lift the tool back up. 
 | --- | --- |
 | [![Go2 low forward reach](docs/media/go2-low-reach.gif)](docs/media/go2-low-reach.gif) | [![L1-W low forward reach](docs/media/l1w-low-reach.gif)](docs/media/l1w-low-reach.gif) |
 
-## How 2PWBC works
+## How SharedWM works
 
 - **Whole-body control.** The arm policy produces arm joint targets and plans body pitch and roll. The locomotion policy takes that plan in the same control step, alongside the commanded base velocity, so the base can adjust its posture as the arm reaches.
 - **Differentiable world model.** A learned dynamics model fits trajectories from the physics backend and predicts how the base and joints respond to control targets. It rolls the two policies forward together and evaluates locomotion and end-effector tracking rewards along the predicted trajectory.
-- **BPTT.** Gradients from the multi-step return flow backward through the predicted states and the policy coupling. This lets the arm policy learn how its body plan affects future locomotion and end-effector tracking.
+- **Backpropagation through time (BPTT).** End-effector tracking gradients flow through differentiable forward kinematics, the world model and the locomotion policy to the arm policy’s pitch/roll planner. Each policy updates its own parameters using its own return.
 
 L1-W adds four wheel velocity targets to the leg and arm position targets and uses a command-gated gait clock.
 
@@ -91,23 +91,23 @@ uv run legged-train --task go2 --sim mujoco algo.num_envs=1024 algo.max_iteratio
 uv run --extra mjwarp legged-train --task l1w --sim mjwarp algo.num_envs=2048 algo.max_iterations=20000
 ```
 
-The equivalent launcher for the 20k run is `bash train_2pwbc.sh --task l1w --sim mjwarp 2048 20000`. The two numbers select the environment count and training iterations. Domain randomization and random action delay default to off. To enable both, append `env.domain_rand.enabled=true env.domain_rand.randomize_action_delay=true`. For resuming and TensorBoard, see the [training guide](migration/README.md).
+The equivalent launcher for the 20k run is `bash train_sharedwm.sh --task l1w --sim mjwarp 2048 20000`. The two numbers select the environment count and training iterations. Domain randomization and random action delay default to off. To enable both, append `env.domain_rand.enabled=true env.domain_rand.randomize_action_delay=true`. For resuming and TensorBoard, see the [training guide](migration/README.md).
 
 ## Evaluation and video recording
 
 After training L1-W, run the following commands from the repository root to open the MuJoCo viewer. Playback selects the highest-numbered checkpoint in the latest run. You can also set `RUN` to a specific run directory or a `model_*.pt` file.
 
 ```bash
-RUN=logs/2pwbc-mjwarp/L1WArmManipLoco
-uv run 2pwbc-play --run "$RUN" --sim mujoco --device cpu
+RUN=logs/sharedwm-mjwarp/L1WArmManipLoco
+uv run sharedwm-play --run "$RUN" --sim mujoco --device cpu
 ```
 
-Use ↑/↓ for forward/backward, ←/→ to turn, `7`/`8` to strafe and Enter to stop. `U`/`J`, `H`/`K` and `Y`/`O` nudge the tool target along x, y and z. Add `--no-keyboard` for sampled task commands or run `uv run legged-eval --run "$RUN" --sim mujoco training.device=cpu`. For the Go2 training example, use `RUN=logs/2pwbc-mujoco/Go2ArmManipLoco`.
+Use ↑/↓ for forward/backward, ←/→ to turn, `7`/`8` to strafe and Enter to stop. `U`/`J`, `H`/`K` and `Y`/`O` nudge the tool target along x, y and z. Add `--no-keyboard` for sampled task commands or run `uv run legged-eval --run "$RUN" --sim mujoco training.device=cpu`. For the Go2 training example, use `RUN=logs/sharedwm-mujoco/Go2ArmManipLoco`.
 
 Record 10 seconds of sampled commands to an MP4. The Linux command below uses EGL for offscreen rendering and adds the video encoder for this invocation.
 
 ```bash
-MUJOCO_GL=egl uv run --with imageio-ffmpeg 2pwbc-play --run "$RUN" --sim mujoco --device cpu \
+MUJOCO_GL=egl uv run --with imageio-ffmpeg sharedwm-play --run "$RUN" --sim mujoco --device cpu \
   --record videos/rollout.mp4 --duration 10
 ```
 
@@ -115,8 +115,8 @@ MUJOCO_GL=egl uv run --with imageio-ffmpeg 2pwbc-play --run "$RUN" --sim mujoco 
 
 | To change | Start here |
 | --- | --- |
-| Robot commands, controls, or rewards | [Go2 task config](src/legged_manipulation_unilab/conf/wbc2p/task/go2/) · [L1-W task config](src/legged_manipulation_unilab/conf/wbc2p/task/l1w/) |
-| World model, replay, or policy training settings | [Shared training config](src/legged_manipulation_unilab/conf/wbc2p/config.yaml) |
+| Robot commands, controls, or rewards | [Go2 task config](src/legged_manipulation_unilab/conf/sharedwm/task/go2/) · [L1-W task config](src/legged_manipulation_unilab/conf/sharedwm/task/l1w/) |
+| World model, replay, or policy training settings | [Shared training config](src/legged_manipulation_unilab/conf/sharedwm/config.yaml) |
 | Robot models, meshes, or scenes | [Bundled robot assets](src/legged_manipulation_unilab/assets/robots/) |
 
 See the [project license](LICENSE) and [source and asset notices](NOTICE.md).
@@ -125,5 +125,6 @@ See the [project license](LICENSE) and [source and asset notices](NOTICE.md).
 
 - [UniLab](https://github.com/Motphys/UniLab)
 - [SuperMimic](https://github.com/HybridRobotics/supermimic)
+- [Uni-SuperMimic](https://github.com/Motphys/Uni-SuperMimic)
 - [RoboDuet](https://github.com/locomanip-duet/RoboDuet)
 - [legged-manipulation_unilab](https://github.com/unilabsim/legged-manipulation_unilab)

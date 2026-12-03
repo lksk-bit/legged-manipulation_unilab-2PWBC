@@ -1,4 +1,4 @@
-"""Open a 2PWBC checkpoint with the MuJoCo keyboard viewer."""
+"""Open a SharedWM checkpoint with the MuJoCo keyboard viewer."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from legged_manipulation_unilab.sim_backends import SIM_BACKENDS, canonical_back
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="2PWBC keyboard playback")
+    parser = argparse.ArgumentParser(description="SharedWM keyboard playback")
     parser.add_argument("--run", required=True, help="Checkpoint file, run directory, or log group")
     parser.add_argument("--checkpoint", default="-1", help="Checkpoint iteration or filename")
     parser.add_argument("--device", help="Policy device, for example cpu or cuda:0")
@@ -26,10 +26,10 @@ def main(argv: list[str] | None = None) -> None:
         if not math.isfinite(args.duration) or args.duration <= 0:
             parser.error("--duration must be positive and finite")
 
-    from legged_manipulation_unilab.training import wbc2p
+    from legged_manipulation_unilab.training import sharedwm
 
-    wbc2p.play(
-        wbc2p.checkpoint_path(args.run, args.checkpoint),
+    sharedwm.play(
+        sharedwm.checkpoint_path(args.run, args.checkpoint),
         args.device,
         args.speed,
         keyboard=not args.no_keyboard,

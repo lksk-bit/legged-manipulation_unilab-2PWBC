@@ -1,4 +1,4 @@
-"""Independent 2PWBC L1-W + Airbot task registration."""
+"""Independent SharedWM L1-W + Airbot task registration."""
 
 from .manip_loco import L1WArmManipLocoCfg, make_l1_w_arm_manip_loco_env
 

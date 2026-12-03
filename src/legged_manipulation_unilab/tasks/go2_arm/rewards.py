@@ -3,8 +3,8 @@
 import torch
 from torch import nn
 
-from legged_manipulation_unilab.algos.wbc2p.bridge import POS
-from legged_manipulation_unilab.algos.wbc2p.geometry import inverse, rotate
+from legged_manipulation_unilab.algos.sharedwm.bridge import POS
+from legged_manipulation_unilab.algos.sharedwm.geometry import inverse, rotate
 
 
 class Go2ImaginedRewards(nn.Module):

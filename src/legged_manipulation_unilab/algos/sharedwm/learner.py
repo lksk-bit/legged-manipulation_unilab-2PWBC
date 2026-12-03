@@ -221,7 +221,7 @@ class Learner:
 
     def check_gradients(self):
         if self.cuda_graph and self._invalid_gradient.item():
-            raise FloatingPointError("2PWBC detected a non-finite gradient norm")
+            raise FloatingPointError("SharedWM detected a non-finite gradient norm")
 
     def optimize(self, key, loss):
         opt = self.optimizers[key]

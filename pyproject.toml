@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "legged-manipulation-unilab"
 version = "0.1.0"
-description = "2PWBC world-model training for Go2 and L1-W manipulation and locomotion"
+description = "SharedWM world-model training for Go2 and L1-W manipulation and locomotion"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = "Apache-2.0 AND BSD-3-Clause"
@@ -22,7 +22,7 @@ dependencies = [
 legged-train = "legged_manipulation_unilab.cli:train_main"
 legged-eval = "legged_manipulation_unilab.cli:eval_main"
 legged-assets = "legged_manipulation_unilab.assets:main"
-2pwbc-play = "legged_manipulation_unilab.interactive:main"
+sharedwm-play = "legged_manipulation_unilab.interactive:main"
 
 [project.optional-dependencies]
 mjwarp = ["unilab[mjwarp]==1.6.4"]

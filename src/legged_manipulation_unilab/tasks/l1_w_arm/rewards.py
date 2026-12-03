@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from legged_manipulation_unilab.algos.wbc2p.geometry import inverse, rotate, unit
+from legged_manipulation_unilab.algos.sharedwm.geometry import inverse, rotate, unit
 from legged_manipulation_unilab.tasks.go2_arm.manager_env import ManipLocoReward
 
 WHEEL_Y = (0.159412, -0.159399, -0.159350, 0.159350)

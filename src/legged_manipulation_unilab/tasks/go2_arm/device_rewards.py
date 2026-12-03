@@ -3,8 +3,8 @@
 import torch
 from unilab.base.reset_selection import ResetSelection
 
-from legged_manipulation_unilab.algos.wbc2p.cuda_graph import CudaGraph
-from legged_manipulation_unilab.algos.wbc2p.geometry import (
+from legged_manipulation_unilab.algos.sharedwm.cuda_graph import CudaGraph
+from legged_manipulation_unilab.algos.sharedwm.geometry import (
     desired_up,
     heading,
     inverse,

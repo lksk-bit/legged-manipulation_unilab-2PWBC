@@ -49,7 +49,7 @@ class MtxWarpSensors:
         collision = domains["rigid_collision"]
         solver = domains["solver"]
         if solver.uses_island_solver_layout:
-            raise RuntimeError("2PWBC MtxWarp sensors require the Motrix global constraint layout")
+            raise RuntimeError("SharedWM MtxWarp sensors require the Motrix global constraint layout")
         self.contact_words, fields = _struct_words(warp, collision.contacts)
         self.normal = self.contact_words[..., fields["normal"]:fields["normal"] + 3]
         self.point = self.contact_words[..., fields["point"]:fields["point"] + 3]
@@ -72,7 +72,7 @@ class MtxWarpSensors:
         count = len(backend.get_actuator_names())
         order = np.concatenate((implicit, explicit))
         if len(implicit) != actuators.num_implicit_uni_actuators or not np.array_equal(np.sort(order), np.arange(count)):
-            raise RuntimeError("2PWBC MtxWarp expects bounded or explicit single-joint actuators")
+            raise RuntimeError("SharedWM MtxWarp expects bounded or explicit single-joint actuators")
         self.implicit_count = len(implicit)
         self.actuator_columns = torch.tensor(np.argsort(order), device=self.device)
         self.explicit_forces = _tensor(domains["constraints"].constraints.explicit_dof_forces).reshape(backend.num_envs, -1)
@@ -100,7 +100,7 @@ class MtxWarpSensors:
                 site_name, radius = target
                 site = model.get_site(site_name)
                 self.touches[name] = (
-                    f"wbc2p_touch_pos_{name}", collider_links == int(link_ids[int(site.index)]), radius,
+                    f"sharedwm_touch_pos_{name}", collider_links == int(link_ids[int(site.index)]), radius,
                 )
         self.pending = False
         self.num_colliders = len(collider_links)

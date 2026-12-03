@@ -13,7 +13,7 @@ import torch
 
 from legged_manipulation_unilab.assets import ASSETS_ROOT_PATH
 from legged_manipulation_unilab.cli import compose_config
-from legged_manipulation_unilab.training.wbc2p import _make_env as _make_wm_env
+from legged_manipulation_unilab.training.sharedwm import _make_env as _make_wm_env
 
 _GO2_ARM_MANIP_LOCO_MODULE = "legged_manipulation_unilab.tasks.go2_arm.manip_loco"
 _REGISTRY_MODULE = "unilab.base.registry"
@@ -107,10 +107,10 @@ def test_go2_arm_config_uses_manager_terms():
 
 
 @pytest.mark.slow
-def test_wbc2p_unified_frame_matches_reference_layout():
+def test_sharedwm_unified_frame_matches_reference_layout():
     """Unified2's 63 entries must retain the original observation semantics."""
     pytest.importorskip("mujoco", reason="mujoco not installed")
-    cfg = compose_config("wbc2p", "mujoco", [], task="go2")
+    cfg = compose_config("sharedwm", "mujoco", [], task="go2")
     cfg.algo.num_envs = 1
     cfg.env.domain_rand.update(_DISABLED_DOMAIN_RAND)
     env = _make_wm_env(cfg, 1)
@@ -128,10 +128,10 @@ def test_wbc2p_unified_frame_matches_reference_layout():
         np.testing.assert_allclose(frame[:, 48:51], [[0.4, -0.2, 0.1]], atol=1e-6)
         np.testing.assert_allclose(frame[:, 59:63], np.sin(2 * np.pi * command.feet_phase))
         np.testing.assert_allclose(state.obs["critic"][:, -9:-7], 0.0)
-        assert state.info["wbc2p_reward"].shape == (1, 2)
-        np.testing.assert_allclose(state.reward, state.info["wbc2p_reward"][:, 0])
-        assert "wbc2p/reward_raw" in state.info["log"]
-        assert 0.0 <= state.info["log"]["wbc2p/leg_target_clip_fraction"] <= 1.0
+        assert state.info["sharedwm_reward"].shape == (1, 2)
+        np.testing.assert_allclose(state.reward, state.info["sharedwm_reward"][:, 0])
+        assert "sharedwm/reward_raw" in state.info["log"]
+        assert 0.0 <= state.info["log"]["sharedwm/leg_target_clip_fraction"] <= 1.0
         command.set_velocity_command(np.zeros(3))
         phase_before = command.feet_phase.copy()
         standing = env.step(np.zeros((1, 18), dtype=np.float32))
@@ -145,14 +145,14 @@ def test_wbc2p_unified_frame_matches_reference_layout():
         env.close()
 
 
-def test_wbc2p_contact_reward_uses_stance_phase_when_standing():
+def test_sharedwm_contact_reward_uses_stance_phase_when_standing():
     from legged_manipulation_unilab.tasks.go2_arm.manager_env import (
-        _wbc2p_desired_contact,
+        _sharedwm_desired_contact,
     )
 
     phases = np.array([[0.25, 0.75, 0.5, 0.0]], dtype=np.float32)
-    standing = _wbc2p_desired_contact(phases, np.zeros((1, 3)), 0.07)
-    moving = _wbc2p_desired_contact(phases, np.array([[0.4, 0.0, 0.0]]), 0.07)
+    standing = _sharedwm_desired_contact(phases, np.zeros((1, 3)), 0.07)
+    moving = _sharedwm_desired_contact(phases, np.array([[0.4, 0.0, 0.0]]), 0.07)
     assert np.all(standing > 0.99)
     assert moving[0, 0] > 0.99
     assert moving[0, 1] < 0.01
@@ -160,10 +160,10 @@ def test_wbc2p_contact_reward_uses_stance_phase_when_standing():
 
 
 @pytest.mark.slow
-def test_wbc2p_arm_action_has_independent_rate_penalty():
+def test_sharedwm_arm_action_has_independent_rate_penalty():
     pytest.importorskip("mujoco", reason="mujoco not installed")
     cfg = compose_config(
-        "wbc2p", "mujoco", ["reward.raibert_heuristic.weight=-10.0"], task="go2"
+        "sharedwm", "mujoco", ["reward.raibert_heuristic.weight=-10.0"], task="go2"
     )
     cfg.algo.num_envs = 1
     cfg.env.domain_rand.update(_DISABLED_DOMAIN_RAND)
@@ -181,8 +181,8 @@ def test_wbc2p_arm_action_has_independent_rate_penalty():
         assert log["reward/action_rate"] == pytest.approx(0.0)
         assert log["reward/arm_action_rate"] < 0.0
         assert log["reward/raibert_heuristic"] < 0.0
-        assert log["wbc2p/reward_leg"] == pytest.approx(
-            log["wbc2p/leg_positive"] * log["wbc2p/leg_penalty_factor"]
+        assert log["sharedwm/reward_leg"] == pytest.approx(
+            log["sharedwm/leg_positive"] * log["sharedwm/leg_penalty_factor"]
         )
     finally:
         env.close()
@@ -236,7 +236,7 @@ def test_go2_arm_mba_reset_step_contract():
 def test_go2_arm_effort_reward_terms_use_physics_state():
     pytest.importorskip("mujoco", reason="mujoco not installed")
     cfg = compose_config(
-        "wbc2p",
+        "sharedwm",
         "mujoco",
         [
             "reward.dof_pos_limits.weight=-10.0",

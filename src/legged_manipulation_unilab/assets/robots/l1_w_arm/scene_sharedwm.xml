@@ -1,4 +1,4 @@
-<mujoco model="L1-W + Airbot 2PWBC">
+<mujoco model="L1-W + Airbot SharedWM">
   <include file="scene_flat.xml"/>
   <sensor>
     <contact name="FBL_tire_force" geom1="floor" geom2="FBL_FOOT" data="force" reduce="netforce"/>

@@ -1,6 +1,6 @@
-# 基于 UniLab 的全身控制移动操作
+# 在 UniLab 上用共享可微世界模型学习全身移动操作
 
-协调搭载 Airbot 机械臂的 Go2 四足机器人和 L1-W 轮足机器人的移动与操作，使其在全向移动的同时跟踪末端目标。底盘和机械臂策略共享一个可微世界模型（WM），通过时间反向传播（BPTT）训练。支持Mujoco、MJWarp、MotrixSim、MtxWarp等四种物理后端进行训练。**单卡 RTX 5080，MJWarp 约 30 分钟完成 L1-W 的 20,000 轮训练。** [查看训练效率](#训练效率)
+SharedWM 协调搭载 Airbot 机械臂的 Go2 四足机器人和 L1-W 轮足机器人的移动与操作，使其在全向移动的同时跟踪末端目标。共享可微世界模型支持**跨策略梯度传播**，使机械臂策略能根据末端跟踪效果，同时学习关节动作和发送给底盘的俯仰、横滚指令。训练支持 MuJoCo、MJWarp、MotrixSim 和 MtxWarp 四种物理后端。**单卡 RTX 5080，MJWarp 约 30 分钟完成 L1-W 的 20,000 轮训练。** [查看训练效率](#训练效率)
 
 
 [English](README.md) · [训练与回放](migration/README.md) · [工程结构](docs/README.md)
@@ -23,11 +23,11 @@
 | Go2 + Airbot · 四足 | L1-W + Airbot · 轮足 |
 | --- | --- |
 | [![Go2 低位前伸](docs/media/go2-low-reach.gif)](docs/media/go2-low-reach.gif) | [![L1-W 低位前伸](docs/media/l1w-low-reach.gif)](docs/media/l1w-low-reach.gif) |
-## 2PWBC 的工作原理
+## SharedWM 的工作原理
 
 - **全身控制。** 机械臂策略输出关节目标，并规划机身俯仰和横滚。底盘策略在同一控制步接收该规划和底盘速度指令，使机身在机械臂伸展时同步调整姿态。
 - **可微世界模型。** 动力学模型从仿真轨迹中学习底盘和关节如何响应控制目标，用于联合展开两个策略，并沿预测轨迹计算移动与末端跟踪奖励。
-- **BPTT。** 多步回报的梯度沿预测状态与两个策略之间的耦合关系反向传播，让机械臂策略学到其机身姿态规划对后续移动与末端跟踪的影响。
+- **时间反向传播（BPTT）。** 末端跟踪的梯度经过可微正向运动学、世界模型和底盘策略，传回机械臂策略的俯仰与横滚规划器。两个策略分别根据各自的回报更新自身参数。
 
 L1-W 在腿和机械臂的关节位置目标之外增加四个轮速目标，并使用随速度指令启停的步态时钟。
 
@@ -92,23 +92,23 @@ uv run legged-train --task go2 --sim mujoco algo.num_envs=1024 algo.max_iteratio
 uv run --extra mjwarp legged-train --task l1w --sim mjwarp algo.num_envs=2048 algo.max_iterations=20000
 ```
 
-仓库提供简化训练脚本，20k 示例的等价脚本命令为 `bash train_2pwbc.sh --task l1w --sim mjwarp 2048 20000`，两个数字依次为并行环境数和训练轮数。域随机化和随机动作延迟默认关闭。如需同时开启，在命令末尾追加 `env.domain_rand.enabled=true env.domain_rand.randomize_action_delay=true`。续训和 TensorBoard 用法见[训练指南](migration/README.md)。
+仓库提供简化训练脚本，20k 示例的等价脚本命令为 `bash train_sharedwm.sh --task l1w --sim mjwarp 2048 20000`，两个数字依次为并行环境数和训练轮数。域随机化和随机动作延迟默认关闭。如需同时开启，在命令末尾追加 `env.domain_rand.enabled=true env.domain_rand.randomize_action_delay=true`。续训和 TensorBoard 用法见[训练指南](migration/README.md)。
 
 ## 评估与视频录制
 
 完成上述 L1-W 训练后，在仓库根目录执行以下命令。回放默认取最新运行目录中编号最大的权重，在 MuJoCo 中进行评估。`RUN` 也可以直接指定某个运行目录或 `model_*.pt` 文件。
 
 ```bash
-RUN=logs/2pwbc-mjwarp/L1WArmManipLoco
-uv run 2pwbc-play --run "$RUN" --sim mujoco --device cpu
+RUN=logs/sharedwm-mjwarp/L1WArmManipLoco
+uv run sharedwm-play --run "$RUN" --sim mujoco --device cpu
 ```
 
-↑/↓ 增减前进速度，←/→ 调整转向，`7`/`8` 横移，Enter 停车。`U`/`J`、`H`/`K`、`Y`/`O` 分别沿 x、y、z 轴增量调整末端目标。加 `--no-keyboard` 可改用任务自动采样指令，也可直接运行 `uv run legged-eval --run "$RUN" --sim mujoco training.device=cpu`。评估上述 Go2 训练时，设置 `RUN=logs/2pwbc-mujoco/Go2ArmManipLoco`。
+↑/↓ 增减前进速度，←/→ 调整转向，`7`/`8` 横移，Enter 停车。`U`/`J`、`H`/`K`、`Y`/`O` 分别沿 x、y、z 轴增量调整末端目标。加 `--no-keyboard` 可改用任务自动采样指令，也可直接运行 `uv run legged-eval --run "$RUN" --sim mujoco training.device=cpu`。评估上述 Go2 训练时，设置 `RUN=logs/sharedwm-mujoco/Go2ArmManipLoco`。
 
 以下命令把 10 秒自动采样指令的回放录制为 MP4。在 Linux 上通过 EGL 离屏渲染，视频编码器由 uv 按需提供。
 
 ```bash
-MUJOCO_GL=egl uv run --with imageio-ffmpeg 2pwbc-play --run "$RUN" --sim mujoco --device cpu \
+MUJOCO_GL=egl uv run --with imageio-ffmpeg sharedwm-play --run "$RUN" --sim mujoco --device cpu \
   --record videos/rollout.mp4 --duration 10
 ```
 
@@ -116,8 +116,8 @@ MUJOCO_GL=egl uv run --with imageio-ffmpeg 2pwbc-play --run "$RUN" --sim mujoco 
 
 | 修改目标 | 文件位置 |
 | --- | --- |
-| 机器人指令、控制或奖励 | [Go2 任务配置](src/legged_manipulation_unilab/conf/wbc2p/task/go2/) · [L1-W 任务配置](src/legged_manipulation_unilab/conf/wbc2p/task/l1w/) |
-| 世界模型、经验回放或策略训练参数 | [共用训练配置](src/legged_manipulation_unilab/conf/wbc2p/config.yaml) |
+| 机器人指令、控制或奖励 | [Go2 任务配置](src/legged_manipulation_unilab/conf/sharedwm/task/go2/) · [L1-W 任务配置](src/legged_manipulation_unilab/conf/sharedwm/task/l1w/) |
+| 世界模型、经验回放或策略训练参数 | [共用训练配置](src/legged_manipulation_unilab/conf/sharedwm/config.yaml) |
 | 机器人模型、网格或场景 | [随项目提供的机器人资产](src/legged_manipulation_unilab/assets/robots/) |
 
 许可证及来源见[项目许可证](LICENSE)和[来源与资产声明](NOTICE.md)。
@@ -126,5 +126,6 @@ MUJOCO_GL=egl uv run --with imageio-ffmpeg 2pwbc-play --run "$RUN" --sim mujoco 
 
 - [UniLab](https://github.com/Motphys/UniLab)
 - [SuperMimic](https://github.com/HybridRobotics/supermimic)
+- [Uni-SuperMimic](https://github.com/Motphys/Uni-SuperMimic)
 - [RoboDuet](https://github.com/locomanip-duet/RoboDuet)
 - [legged-manipulation_unilab](https://github.com/unilabsim/legged-manipulation_unilab)

@@ -1,4 +1,4 @@
-"""Live 2PWBC metrics in the style of Uni-SuperMimic's terminal panel."""
+"""Live SharedWM metrics in the style of Uni-SuperMimic's terminal panel."""
 
 from __future__ import annotations
 
@@ -181,6 +181,6 @@ class TrainingPanel:
                 table,
                 footer,
             ),
-            title="2PWBC",
+            title="SharedWM",
             border_style="bright_blue",
         )

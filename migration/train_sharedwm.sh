@@ -43,7 +43,7 @@ esac
 
 case "${TASK}" in
   go2|l1w|l1_w_arm_manip_loco) ;;
-  *) echo "Unknown 2PWBC task: ${TASK}" >&2; exit 2 ;;
+  *) echo "Unknown SharedWM task: ${TASK}" >&2; exit 2 ;;
 esac
 
 TRAIN_ARGS=()

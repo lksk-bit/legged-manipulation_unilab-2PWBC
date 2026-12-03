@@ -3,8 +3,8 @@ defaults:
   - _self_
 
 algo:
-  algo: wbc2p
-  algo_log_name: wbc2p
+  algo: sharedwm
+  algo_log_name: sharedwm
   seed: 1
   num_envs: 1024
   num_steps_per_env: 24
@@ -18,7 +18,7 @@ algo:
 training:
   devices: null
   device: null
-  log_root: logs/2pwbc-${training.sim_backend}
+  log_root: logs/sharedwm-${training.sim_backend}
   log_dir: null
   play_only: false
   live_panel: true

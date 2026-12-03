@@ -1,13 +1,13 @@
-"""Exercise the installed MotrixSim backends through a real 2PWBC task."""
+"""Exercise the installed MotrixSim backends through a real SharedWM task."""
 
 import pytest
 import torch
 
-from legged_manipulation_unilab.algos.wbc2p.bridge import TaskBridge
-from legged_manipulation_unilab.algos.wbc2p.task import Task
+from legged_manipulation_unilab.algos.sharedwm.bridge import TaskBridge
+from legged_manipulation_unilab.algos.sharedwm.task import Task
 from legged_manipulation_unilab.cli import compose_config
 from legged_manipulation_unilab.training.keyboard_play import _load_viewer_model
-from legged_manipulation_unilab.training.wbc2p import _make_env
+from legged_manipulation_unilab.training.sharedwm import _make_env
 
 
 @pytest.mark.slow
@@ -21,7 +21,7 @@ def test_motrix_live_state_and_sensors(robot, width, context_width, sim, native,
         if not torch.cuda.is_available() or not motrix_gpu_available():
             pytest.skip("MtxWarp requires the pinned GPU runtime and CUDA")
 
-    cfg = compose_config("wbc2p", sim, [
+    cfg = compose_config("sharedwm", sim, [
         "env.domain_rand.enabled=true", "env.domain_rand.randomize_action_delay=true",
         "env.domain_rand.action_delay_probability=1.0",
     ], task=robot)

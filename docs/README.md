@@ -2,9 +2,9 @@
 
 | Path | Responsibility |
 |---|---|
-| `src/legged_manipulation_unilab/conf/wbc2p/` | Hydra defaults and the Go2 and L1-W MuJoCo task configs |
+| `src/legged_manipulation_unilab/conf/sharedwm/` | Hydra defaults and the Go2 and L1-W MuJoCo task configs |
 | `src/legged_manipulation_unilab/tasks/` | UniLab robot registration, controls, commands, observations and real rewards |
-| `src/legged_manipulation_unilab/algos/wbc2p/` | Full-state dynamics, replay, dual policies, differentiable rewards and BPTT |
+| `src/legged_manipulation_unilab/algos/sharedwm/` | Full-state dynamics, replay, dual policies, differentiable rewards and BPTT |
 | `src/legged_manipulation_unilab/training/` | MuJoCo collection, alternating training, logging and keyboard playback |
 | `src/legged_manipulation_unilab/assets/robots/` | Bundled Go2, Airbot and L1-W MuJoCo assets |
 | `migration/` | Training launcher and [training commands](../migration/README.md) |

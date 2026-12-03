@@ -1,4 +1,4 @@
-"""Compose 2PWBC training and MuJoCo evaluation configurations."""
+"""Compose SharedWM training and MuJoCo evaluation configurations."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from legged_manipulation_unilab.sim_backends import SIM_BACKENDS, canonical_backend
 
-CONF_ROOT = Path(__file__).resolve().parent / "conf" / "wbc2p"
+CONF_ROOT = Path(__file__).resolve().parent / "conf" / "sharedwm"
 _TASK_ALIASES = {
     "go2": "go2",
     "l1w": "l1w",
@@ -48,7 +48,7 @@ def compose_config(
     task: str = "go2",
 ) -> DictConfig:
     sim = canonical_backend(sim)
-    if algo != "wbc2p" or sim not in SIM_BACKENDS:
+    if algo != "sharedwm" or sim not in SIM_BACKENDS:
         raise ValueError(f"Unsupported algorithm or simulator: {algo}/{sim}")
     if task not in _TASK_ALIASES:
         raise ValueError(f"Unknown task: {task}")
@@ -65,10 +65,10 @@ def compose_config(
 
 
 def _main(*, play: bool, argv: list[str] | None = None) -> None:
-    description = "Play a 2PWBC checkpoint" if play else "Train Go2 or L1-W with 2PWBC"
+    description = "Play a SharedWM checkpoint" if play else "Train Go2 or L1-W with SharedWM"
     parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("--task", choices=_TASK_ALIASES, default="go2")
-    parser.add_argument("--algo", choices=("wbc2p",), default="wbc2p")
+    parser.add_argument("--algo", choices=("sharedwm",), default="sharedwm")
     parser.add_argument("--sim", type=canonical_backend, choices=SIM_BACKENDS, default=None if play else "mujoco")
     parser.add_argument("--cfg", action="store_true", help="Print the resolved configuration")
     if play:
@@ -88,26 +88,26 @@ def _main(*, play: bool, argv: list[str] | None = None) -> None:
                 parser.error(f"use --{option} or algo.{key}, not both")
             cfg.algo[key] = value
     cfg.training.play_only = play
-    from legged_manipulation_unilab.training import wbc2p
+    from legged_manipulation_unilab.training import sharedwm
 
     if args.cfg:
         if not play:
-            wbc2p.resolve_training_device(cfg)
+            sharedwm.resolve_training_device(cfg)
         print(OmegaConf.to_yaml(cfg, resolve=True))
         return
 
     if play:
         if str(cfg.algo.load_run) in {"", "-1"}:
             parser.error("provide --run or algo.load_run")
-        wbc2p.play(
-            wbc2p.checkpoint_path(cfg.algo.load_run, cfg.algo.checkpoint),
+        sharedwm.play(
+            sharedwm.checkpoint_path(cfg.algo.load_run, cfg.algo.checkpoint),
             cfg.training.device,
             cfg.interactive.speed,
             keyboard=cfg.interactive.keyboard,
             sim=args.sim,
         )
     else:
-        wbc2p.train(cfg)
+        sharedwm.train(cfg)
 
 
 def train_main() -> None:

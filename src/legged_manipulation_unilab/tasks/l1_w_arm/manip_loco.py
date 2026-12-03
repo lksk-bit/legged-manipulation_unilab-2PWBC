@@ -1,4 +1,4 @@
-"""L1-W + Airbot 2PWBC task on the shared manager-based runtime."""
+"""L1-W + Airbot SharedWM task on the shared manager-based runtime."""
 
 from dataclasses import dataclass, field
 
@@ -18,7 +18,7 @@ from legged_manipulation_unilab.tasks.go2_arm.manip_loco import (
 )
 from legged_manipulation_unilab.tasks.l1_w_arm.rewards import L1WArmReward
 
-_SCENE = str(ASSETS_ROOT_PATH / "robots/l1_w_arm/scene_2pwbc.xml")
+_SCENE = str(ASSETS_ROOT_PATH / "robots/l1_w_arm/scene_sharedwm.xml")
 _FEET = ("FBL", "FAR", "RBL", "RAR")
 _WHEELS = ("FBL", "FAR", "RAR", "RBL")
 

@@ -9,26 +9,26 @@ import torch
 from hydra.utils import get_class
 from omegaconf import OmegaConf
 
-from legged_manipulation_unilab.algos.wbc2p.bridge import (
+from legged_manipulation_unilab.algos.sharedwm.bridge import (
     DQ,
     QUAT,
     STATE_DIM,
     Q,
     TaskBridge,
 )
-from legged_manipulation_unilab.algos.wbc2p.command_schedule import ImaginedCommandSchedule
-from legged_manipulation_unilab.algos.wbc2p.geometry import (
+from legged_manipulation_unilab.algos.sharedwm.command_schedule import ImaginedCommandSchedule
+from legged_manipulation_unilab.algos.sharedwm.geometry import (
     ee_tracking,
     multiply,
     rotation_vector,
     yaw_pose,
     yaw_quat,
 )
-from legged_manipulation_unilab.algos.wbc2p.learner import Learner
-from legged_manipulation_unilab.algos.wbc2p.replay import Replay
-from legged_manipulation_unilab.algos.wbc2p.task import Task
+from legged_manipulation_unilab.algos.sharedwm.learner import Learner
+from legged_manipulation_unilab.algos.sharedwm.replay import Replay
+from legged_manipulation_unilab.algos.sharedwm.task import Task
 from legged_manipulation_unilab.cli import CONF_ROOT, compose_config
-from legged_manipulation_unilab.training.wbc2p import (
+from legged_manipulation_unilab.training.sharedwm import (
     Collector,
     PolicySession,
     _make_env,
@@ -42,7 +42,7 @@ from legged_manipulation_unilab.training.wbc2p import (
 def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
     cfg = compose_config(
-        "wbc2p",
+        "sharedwm",
         "mujoco",
         [
             "world_model.hidden_dims=[32,32]",
@@ -64,9 +64,9 @@ def runtime(tmp_path, monkeypatch):
 
 def test_go2_uses_task_raibert_weight():
     profile = OmegaConf.load(CONF_ROOT / "task" / "go2" / "rewards.yaml")
-    default = compose_config("wbc2p", "mujoco", [], task="go2")
+    default = compose_config("sharedwm", "mujoco", [], task="go2")
     custom = compose_config(
-        "wbc2p",
+        "sharedwm",
         "mujoco",
         ["reward.raibert_heuristic.weight=-10.0"],
         task="go2",
@@ -76,9 +76,9 @@ def test_go2_uses_task_raibert_weight():
 
 
 def test_reward_profiles_are_independent():
-    go2 = compose_config("wbc2p", "mujoco", ["reward.base_height.weight=-7"], task="go2")
+    go2 = compose_config("sharedwm", "mujoco", ["reward.base_height.weight=-7"], task="go2")
     l1w_profile = OmegaConf.load(CONF_ROOT / "task" / "l1w" / "rewards.yaml")
-    l1w = compose_config("wbc2p", "mujoco", [], task="l1w")
+    l1w = compose_config("sharedwm", "mujoco", [], task="l1w")
     assert go2.reward.base_height.weight == -7
     assert l1w.reward.base_height.weight == l1w_profile.reward.base_height.weight
     assert go2.reward.feet_slip.func != l1w.reward.feet_slip.func
@@ -172,7 +172,7 @@ def test_go2_leg_pose_is_quadratic_at_standstill_and_in_motion(runtime):
 @pytest.mark.parametrize("robot", ["go2", "l1w"])
 def test_initial_ee_goal_uses_refreshed_reset_pose(robot, tmp_path, monkeypatch):
     monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
-    cfg = compose_config("wbc2p", "mujoco", [], task=robot)
+    cfg = compose_config("sharedwm", "mujoco", [], task=robot)
     env = _make_env(cfg, 2, collector_observations=True)
     try:
         command = env.command_manager.get_term("task")
@@ -196,7 +196,7 @@ def test_initial_ee_goal_uses_refreshed_reset_pose(robot, tmp_path, monkeypatch)
 @pytest.mark.parametrize("robot", ["go2", "l1w"])
 def test_mirrorup_matches_reference_and_preserves_gradients(robot, tmp_path, monkeypatch):
     monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
-    cfg = compose_config("wbc2p", "mujoco", [], task=robot)
+    cfg = compose_config("sharedwm", "mujoco", [], task=robot)
     env = _make_env(cfg, 4, collector_observations=True)
     try:
         env.reset(seed=915)
@@ -439,7 +439,7 @@ def test_resume_and_planner_only_ee_gradient(runtime, tmp_path):
 def test_l1w_action_delay_is_sampled_at_reset_and_replayed(dr_enabled, tmp_path, monkeypatch):
     monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
     cfg = compose_config(
-        "wbc2p", "mujoco",
+        "sharedwm", "mujoco",
         [f"env.domain_rand.enabled={str(dr_enabled).lower()}",
          "env.domain_rand.randomize_action_delay=true"], task="l1w",
     )
@@ -476,7 +476,7 @@ def test_l1w_action_delay_is_sampled_at_reset_and_replayed(dr_enabled, tmp_path,
 def test_l1w_wheel_targets_and_planner_gradient(tmp_path, monkeypatch):
     monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
     cfg = compose_config(
-        "wbc2p",
+        "sharedwm",
         "mujoco",
         ["world_model.hidden_dims=[32,32]", "policy.hidden_dims=[24,24]"],
         task="l1_w_arm_manip_loco",
@@ -605,7 +605,7 @@ def test_l1w_rolling_reward_support_order_and_gradients(tmp_path, monkeypatch):
     from legged_manipulation_unilab.tasks.l1_w_arm.rewards import WHEEL_Y
 
     monkeypatch.setenv("LEGGED_MANIPULATION_ASSET_CACHE", str(tmp_path / "assets"))
-    cfg = compose_config("wbc2p", "mujoco", [], task="l1w")
+    cfg = compose_config("sharedwm", "mujoco", [], task="l1w")
     env = _make_env(cfg, 4, collector_observations=True)
     try:
         env.reset(seed=202)
@@ -726,7 +726,7 @@ def test_replay_chunk_matches_single_writes_after_ring_wrap():
 @pytest.mark.parametrize(("robot", "use_phase"), [("go2", True), ("l1w", True), ("l1w", False)])
 def test_tensor_schedule_matches_manager_across_command_switches(robot, use_phase):
     # Fixed draws make the trajectories directly comparable across RNG devices.
-    cfg = compose_config("wbc2p", "mujoco", [
+    cfg = compose_config("sharedwm", "mujoco", [
         f"++env.command_config.enable_gait_phase={str(use_phase).lower()}",
         "env.command_config.vel_limit=[[0.4,0,0],[0.4,0,0]]",
         "env.command_config.zero_command_prob=0", "env.command_config.resample_time_s=0.08",

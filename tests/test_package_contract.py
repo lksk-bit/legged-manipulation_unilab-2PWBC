@@ -42,7 +42,7 @@ def test_bundled_assets_work_offline_and_repair_cache(monkeypatch, tmp_path):
     root = assets.ensure_assets()
     for scene, actions in (
         ("go2_arm/scene_flat.xml", 18),
-        ("l1_w_arm/scene_2pwbc.xml", 22),
+        ("l1_w_arm/scene_sharedwm.xml", 22),
     ):
         model = mujoco.MjModel.from_xml_path(str(root / "robots" / scene))
         assert model.nu == actions

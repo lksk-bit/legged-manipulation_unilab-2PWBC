@@ -1,15 +1,15 @@
-# 2PWBC 训练、续训与回放
+# SharedWM 训练、续训与回放
 
 ## 配置
 
 | 文件 | 内容 |
 |---|---|
-| `conf/wbc2p/config.yaml` | World Model、Replay、BPTT、双策略和运行配置 |
-| `conf/wbc2p/task/go2/base.yaml` | Go2 共用命令、控制和环境 |
-| `conf/wbc2p/task/go2/rewards.yaml` | Go2 奖励权重、参数及 MuJoCo 和想象展开实现 |
-| `conf/wbc2p/task/l1w/base.yaml` | L1-W 共用命令、控制和环境 |
-| `conf/wbc2p/task/l1w/rewards.yaml` | L1-W 奖励权重、参数及 MuJoCo 和想象展开实现 |
-| `conf/wbc2p/task/{go2,l1w}/{mujoco,mjwarp,motrix,mtxwarp}.yaml` | 仿真后端及其接触容量、域随机化配置 |
+| `conf/sharedwm/config.yaml` | World Model、Replay、BPTT、双策略和运行配置 |
+| `conf/sharedwm/task/go2/base.yaml` | Go2 共用命令、控制和环境 |
+| `conf/sharedwm/task/go2/rewards.yaml` | Go2 奖励权重、参数及 MuJoCo 和想象展开实现 |
+| `conf/sharedwm/task/l1w/base.yaml` | L1-W 共用命令、控制和环境 |
+| `conf/sharedwm/task/l1w/rewards.yaml` | L1-W 奖励权重、参数及 MuJoCo 和想象展开实现 |
+| `conf/sharedwm/task/{go2,l1w}/{mujoco,mjwarp,motrix,mtxwarp}.yaml` | 仿真后端及其接触容量、域随机化配置 |
 
 路径相对于 `src/legged_manipulation_unilab/`。使用 `uv run legged-train --task go2 --cfg` 打印最终配置。Go2 的 Raibert 权重由任务奖励配置指定。L1-W 的机身高度目标为 `0.30 m`，高度误差权重为 `-10`。
 
@@ -30,9 +30,9 @@ L1-W 使用加权奖励直接求和。机械臂 Planner 输出俯仰和横滚指
 ## 从零开始
 
 ```bash
-bash train_2pwbc.sh --task go2 1024 30000
+bash train_sharedwm.sh --task go2 1024 30000
 
-bash train_2pwbc.sh --task l1w 1024 30000
+bash train_sharedwm.sh --task l1w 1024 30000
 ```
 
 `CUDA_VISIBLE_DEVICES` 选择物理 GPU，CUDA 对进程可见的设备从 `cuda:0` 开始编号。两个数字依次是并行环境数和训练轮数，默认为 `1024 3000`。
@@ -48,16 +48,16 @@ BPTT 会在每个更新内批量计算整段想象轨迹的 FK、奖励和 Criti
 ## MJWarp
 
 ```bash
-bash train_2pwbc.sh --task l1w --sim mjwarp 1024 30000
+bash train_sharedwm.sh --task l1w --sim mjwarp 1024 30000
 ```
 
-Go2 用 `--task go2`。训练脚本同步 MJWarp extra，日志位于 `logs/2pwbc-mjwarp/`。单独运行命令时用 `uv run --extra mjwarp`，训练脚本支持在位置参数前加 `--sim mjwarp`。`env.mjwarp_nconmax` 和 `env.mjwarp_njmax` 分别设置接触和约束容量。
+Go2 用 `--task go2`。训练脚本同步 MJWarp extra，日志位于 `logs/sharedwm-mjwarp/`。单独运行命令时用 `uv run --extra mjwarp`，训练脚本支持在位置参数前加 `--sim mjwarp`。`env.mjwarp_nconmax` 和 `env.mjwarp_njmax` 分别设置接触和约束容量。
 
 MJWarp 训练和训练脚本默认使用项目里的 `logs/.tmp/` 存放临时文件。可用 `TMPDIR` 指定其他可写目录。
 
 ```bash
-uv run --extra mjwarp 2pwbc-play --run "${RUN}" --sim mjwarp --device cuda:0
-uv run 2pwbc-play --run "${RUN}" --sim mujoco --device cpu
+uv run --extra mjwarp sharedwm-play --run "${RUN}" --sim mjwarp --device cuda:0
+uv run sharedwm-play --run "${RUN}" --sim mujoco --device cpu
 ```
 
 两条命令都打开 MuJoCo 键盘窗口，`--sim` 决定实际推进机器人状态的物理后端。省略 `--sim` 时使用 checkpoint 记录的后端。
@@ -66,17 +66,17 @@ uv run 2pwbc-play --run "${RUN}" --sim mujoco --device cpu
 
 ```bash
 # MotrixSim 用 CPU 跑物理，World Model 和策略在 GPU 上训练
-bash train_2pwbc.sh --task go2 --sim motrix 512 30000
+bash train_sharedwm.sh --task go2 --sim motrix 512 30000
 
 # MtxWarp 用 NVIDIA GPU 跑物理和学习
-bash train_2pwbc.sh --task l1w --sim mtxwarp 512 30000
+bash train_sharedwm.sh --task l1w --sim mtxwarp 512 30000
 ```
 
-两个后端都支持 Go2 和 L1-W 的训练与续训。`--sim motrixsim` 是 `--sim motrix` 的别名。脚本同步同名依赖 extra，日志分别写到 `logs/2pwbc-motrix/` 和 `logs/2pwbc-mtxwarp/`。MtxWarp 需要 Linux x86-64 和 NVIDIA CUDA。
+两个后端都支持 Go2 和 L1-W 的训练与续训。`--sim motrixsim` 是 `--sim motrix` 的别名。脚本同步同名依赖 extra，日志分别写到 `logs/sharedwm-motrix/` 和 `logs/sharedwm-mtxwarp/`。MtxWarp 需要 Linux x86-64 和 NVIDIA CUDA。
 
 ```bash
-uv run --extra motrix 2pwbc-play --run "${RUN}" --sim motrix --device cpu
-uv run --extra mtxwarp 2pwbc-play --run "${RUN}" --sim mtxwarp --device cuda:0
+uv run --extra motrix sharedwm-play --run "${RUN}" --sim motrix --device cpu
+uv run --extra mtxwarp sharedwm-play --run "${RUN}" --sim mtxwarp --device cuda:0
 ```
 
 回放沿用 MuJoCo 键盘窗口，并关闭域随机化。训练时 MtxWarp 的足端接触力传感器使用求解器法向力，域随机化支持摩擦、PD 和任务层动作延迟，质量、质心、关节 armature 和外力推扰默认关闭。CPU Motrix 的 L1-W 保留配置中的 PD 增益，混合位置和轮电机模型的 PD 随机化默认关闭。
@@ -86,17 +86,17 @@ uv run --extra mtxwarp 2pwbc-play --run "${RUN}" --sim mtxwarp --device cuda:0
 将 `RUN` 设为已有运行目录，并沿用该次训练的任务、后端及配置覆盖项。以下命令从最新完整 checkpoint 恢复两个 Actor、两个 Critic、World Model、优化器及归一化统计，重新采集 Replay，在原日志目录追加 1000 轮。
 
 ```bash
-bash train_2pwbc.sh --task l1w --sim mjwarp --resume "${RUN}" 2048 1000
+bash train_sharedwm.sh --task l1w --sim mjwarp --resume "${RUN}" 2048 1000
 ```
 
-日志默认写入 `logs/2pwbc-mujoco/Go2ArmManipLoco/` 或 `logs/2pwbc-mujoco/L1WArmManipLoco/`。一份训练目录包含完整 checkpoint、单独的 Actor 权重、实际运行配置和 TensorBoard 事件。
+日志默认写入 `logs/sharedwm-mujoco/Go2ArmManipLoco/` 或 `logs/sharedwm-mujoco/L1WArmManipLoco/`。一份训练目录包含完整 checkpoint、单独的 Actor 权重、实际运行配置和 TensorBoard 事件。
 
 ## 回放与 TensorBoard
 
 ```bash
-uv run 2pwbc-play --run "${RUN}" --device cpu
+uv run sharedwm-play --run "${RUN}" --device cpu
 uv run legged-eval --run "${RUN}" training.device=cpu interactive.keyboard=true
-uv run tensorboard --logdir logs/2pwbc-mujoco --host 127.0.0.1 --port 16006
+uv run tensorboard --logdir logs/sharedwm-mujoco --host 127.0.0.1 --port 16006
 ```
 
 回放入口支持包含两个 Actor 的完整 checkpoint、运行目录和任务日志目录。机器人和观测结构来自 checkpoint。L1-W 当前底盘观测为 64 维，包含四维门控步态时钟。旧的 60 维无相位权重可回放，恢复相位后训练需从头开始。

@@ -496,7 +496,7 @@ def _scene_with_pd_gains(cfg: Go2ArmManipLocoCfg, directory: str, backend_type: 
                 mesh.set("file", str(alias))
         for index, body in enumerate(scene.iter("body")):
             if not body.get("name"):
-                body.set("name", f"wbc2p_body_{index}")
+                body.set("name", f"sharedwm_body_{index}")
         sensors = scene.find("sensor")
         assert sensors is not None
         motor_names = {motor.get("joint"): motor.get("name") for motor in scene.findall("./actuator/*")}
@@ -525,7 +525,7 @@ def _scene_with_pd_gains(cfg: Go2ArmManipLocoCfg, directory: str, backend_type: 
                     if name in _ARM_TOUCH_SENSORS:
                         site = sensor.attrib["site"]
                         task_sensors[name] = ("touch", (site, float(model.site(site).size[0])))
-                        ET.SubElement(sensors, "framepos", name=f"wbc2p_touch_pos_{name}", objtype="site", objname=site)
+                        ET.SubElement(sensors, "framepos", name=f"sharedwm_touch_pos_{name}", objtype="site", objname=site)
                 elif sensor.tag == "contact":
                     if sensor.get("data", "found") == "found":
                         sensor.set("data", "found")
@@ -591,7 +591,7 @@ def make_go2_arm_manip_loco_env(
     task_sensors = {}
     try:
         if backend_type != "mujoco":
-            scene_tmp = TemporaryDirectory(prefix=f"2pwbc-{backend_type}-")
+            scene_tmp = TemporaryDirectory(prefix=f"sharedwm-{backend_type}-")
             backend_scene = _scene_with_pd_gains(cfg, scene_tmp.name, backend_type, task_sensors)
         else:
             backend_scene = cfg.scene

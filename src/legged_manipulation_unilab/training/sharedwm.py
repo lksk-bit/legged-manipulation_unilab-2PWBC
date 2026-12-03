@@ -1,4 +1,4 @@
-"""Training and agent-only keyboard playback for 2PWBC."""
+"""Training and agent-only keyboard playback for SharedWM."""
 
 from __future__ import annotations
 
@@ -17,13 +17,13 @@ from torch.utils.tensorboard import SummaryWriter
 from unilab.base.config_adapter import EnvConfigAdapter, create_env
 from unilab.base.process_device import bind_backend_process_device
 
-from legged_manipulation_unilab.algos.wbc2p.bridge import QUAT, TaskBridge
-from legged_manipulation_unilab.algos.wbc2p.cuda_graph import CudaGraph
-from legged_manipulation_unilab.algos.wbc2p.geometry import desired_up, inverse, rotate, unit
-from legged_manipulation_unilab.algos.wbc2p.learner import Learner
-from legged_manipulation_unilab.algos.wbc2p.model import DualPolicy, wheel_action_bounds
-from legged_manipulation_unilab.algos.wbc2p.replay import Replay
-from legged_manipulation_unilab.algos.wbc2p.task import Task
+from legged_manipulation_unilab.algos.sharedwm.bridge import QUAT, TaskBridge
+from legged_manipulation_unilab.algos.sharedwm.cuda_graph import CudaGraph
+from legged_manipulation_unilab.algos.sharedwm.geometry import desired_up, inverse, rotate, unit
+from legged_manipulation_unilab.algos.sharedwm.learner import Learner
+from legged_manipulation_unilab.algos.sharedwm.model import DualPolicy, wheel_action_bounds
+from legged_manipulation_unilab.algos.sharedwm.replay import Replay
+from legged_manipulation_unilab.algos.sharedwm.task import Task
 from legged_manipulation_unilab.sim_backends import CUDA_BACKENDS, canonical_backend
 from legged_manipulation_unilab.tasks.go2_arm.manager_env import _command
 from legged_manipulation_unilab.training.wm_panel import TrainingPanel
@@ -51,18 +51,19 @@ def checkpoint_path(run, checkpoint=-1):
 
 def load_checkpoint(path, device):
     data = torch.load(path, map_location=device, weights_only=True)
-    if data.get("format") == "roboduet_wm_v1":
+    checkpoint_format = data.get("format")
+    if checkpoint_format in {"roboduet_wm_v1", "wbc2p_v1", "wbc2p_v2"}:
         cfg = data["config"]
         env = cfg["env"]
         if "roboduet_switch" in env:
             env["wbc_switch"] = env.pop("roboduet_switch")
-        scene = env.get("scene", {})
-        if Path(scene.get("model_file") or "").name == "scene_roboduet.xml":
-            from legged_manipulation_unilab.assets import ASSETS_ROOT_PATH
+        for scene in (env, env.get("scene") or {}):
+            if Path(scene.get("model_file") or "").name in {"scene_roboduet.xml", "scene_2pwbc.xml"}:
+                from legged_manipulation_unilab.assets import ASSETS_ROOT_PATH
 
-            scene["model_file"] = str(ASSETS_ROOT_PATH / "robots/l1_w_arm/scene_2pwbc.xml")
-        data["format"] = "wbc2p_v1"
-    if data.get("format") == "wbc2p_v1":
+                scene["model_file"] = str(ASSETS_ROOT_PATH / "robots/l1_w_arm/scene_sharedwm.xml")
+        data["format"] = "sharedwm_v2"
+    if checkpoint_format in {"roboduet_wm_v1", "wbc2p_v1"}:
         cfg = data["config"]
         env = cfg["env"]
         cfg.pop("stage", None)
@@ -80,9 +81,8 @@ def load_checkpoint(path, device):
         for term in env.pop("stage2_disabled_rewards", ()):
             if term in cfg.get("reward", {}):
                 cfg["reward"][term]["weight"] = 0.0
-        data["format"] = "wbc2p_v2"
-    if data.get("format") != "wbc2p_v2":
-        raise ValueError(f"{path} is not a full 2PWBC checkpoint")
+    if data.get("format") != "sharedwm_v2":
+        raise ValueError(f"{path} is not a full SharedWM checkpoint")
     if not {"arm_actor", "leg_actor"}.issubset(data["modules"]):
         raise ValueError("Whole-body control requires a checkpoint containing both actors")
     # Retired reward settings remain in the configs embedded in older checkpoints.
@@ -118,7 +118,7 @@ def save_checkpoint(run, iteration, learner, cfg):
     config = OmegaConf.to_container(cfg, resolve=True)
     _save_atomic(
         {
-            "format": "wbc2p_v2",
+            "format": "sharedwm_v2",
             "iteration": iteration,
             "config": config,
             "modules": {k: v.state_dict() for k, v in learner.modules.items()},
@@ -129,7 +129,7 @@ def save_checkpoint(run, iteration, learner, cfg):
     for side in learner.names:
         _save_atomic(
             {
-                "format": "wbc2p_actor_v1",
+                "format": "sharedwm_actor_v1",
                 "side": side,
                 "iteration": iteration,
                 "config": config,
@@ -153,7 +153,7 @@ def _check_wheeled_policy_layout(checkpoint):
 def resume(learner, checkpoint, cfg):
     saved = checkpoint["config"]
     if saved["training"]["task_name"] != cfg.training.task_name:
-        raise ValueError("2PWBC checkpoint belongs to a different robot task")
+        raise ValueError("SharedWM checkpoint belongs to a different robot task")
     _check_wheeled_policy_layout(checkpoint)
     if checkpoint["modules"]["leg_actor"]["normalizer.mean"].numel() != learner.policy.leg_width:
         raise ValueError(
@@ -412,12 +412,12 @@ class Collector:
             arm_frames.append(arm_frame.clone() if learner.cuda_graph else arm_frame)
             done = result.terminated | result.truncated
             dones.append(done)
-            rewards.append(torch.as_tensor(result.info["wbc2p_reward"]).mean(dim=0))
+            rewards.append(torch.as_tensor(result.info["sharedwm_reward"]).mean(dim=0))
             log = result.info["log"]
             if not reward_names:
                 reward_names = tuple(
                     name for name in log if name.startswith("reward/") or name in (
-                        "wbc2p/leg_penalty_factor", "wbc2p/leg_target_clip_fraction",
+                        "sharedwm/leg_penalty_factor", "sharedwm/leg_target_clip_fraction",
                     )
                 )
             reward_terms.append([log[name] for name in reward_names])
@@ -550,7 +550,7 @@ class IterationMetrics:
         if self.keys:
             values.update(zip(self.keys, self.host.tolist(), strict=True))
         if values.pop("_invalid_gradient", 0):
-            raise FloatingPointError("2PWBC detected a non-finite gradient norm")
+            raise FloatingPointError("SharedWM detected a non-finite gradient norm")
         for key, intervals in self.spans.items():
             values[key] = sum(
                 start.elapsed_time(end) / 1000 if self.ready is not None else end - start
@@ -573,7 +573,7 @@ def resolve_training_device(cfg):
     devices = cfg.training.devices or []
     if len(devices) > 1 or (devices and cfg.training.device is not None):
         raise ValueError(
-            "2PWBC uses one learner device. Choose training.device or one training.devices entry"
+            "SharedWM uses one learner device. Choose training.device or one training.devices entry"
         )
     device = torch.device(
         f"cuda:{devices[0]}"
@@ -588,9 +588,9 @@ def resolve_training_device(cfg):
 
 def train(cfg):
     if cfg.world_model.representation != "gencoord" or cfg.policy.plan_vel:
-        raise ValueError("2PWBC supports gencoord and a pitch/roll-only planner")
+        raise ValueError("SharedWM supports gencoord and a pitch/roll-only planner")
     if cfg.env.control_config.arm_action_mode != "raw":
-        raise ValueError("2PWBC requires the raw arm actuator interface")
+        raise ValueError("SharedWM requires the raw arm actuator interface")
     if not (cfg.env.wbc_switch.world_model_control and cfg.env.wbc_switch.use_unified_observation):
         raise ValueError("Training requires whole-body control and unified observations")
     if cfg.replay.storage_device not in ("learner", "cpu"):
@@ -677,7 +677,7 @@ def _train_run(cfg, run, source, device, steps_per_update):
             )
         precision = "BF16 MLP / FP32 state" if device.type == "cuda" else "FP32"
         sim = cfg.training.sim_backend
-        print(f"2PWBC training using {sim} on {device} ({precision}): {run.resolve()}", flush=True)
+        print(f"SharedWM training using {sim} on {device} ({precision}): {run.resolve()}", flush=True)
         if learner.cuda_graph:
             print("CUDA Graph enabled for collection and learner updates", flush=True)
         if env.masked_autoreset:
@@ -727,10 +727,10 @@ def _train_run(cfg, run, source, device, steps_per_update):
                 nvtx = torch.cuda.nvtx.range if profile else lambda _: nullcontext()
                 with torch.cuda.profiler.profile() if profile else nullcontext():
                     begin = learner._mark()
-                    with nvtx("2PWBC/Collection"):
+                    with nvtx("SharedWM/Collection"):
                         stats = collector.collect(collect_steps)
                     collected = learner._mark()
-                    with nvtx("2PWBC/World model"):
+                    with nvtx("SharedWM/World model"):
                         batches = replay.sample_dynamics(
                             cfg.world_model.prediction_window, cfg.world_model.batch_size,
                             cfg.world_model.updates,
@@ -746,7 +746,7 @@ def _train_run(cfg, run, source, device, steps_per_update):
                     # Read the previous period after enqueueing fresh collection
                     # and WM work, before issuing another actor graph.
                     publish()
-                    with nvtx("2PWBC/BPTT"):
+                    with nvtx("SharedWM/BPTT"):
                         starts = replay.sample(
                             1, cfg.bptt.batch_size, cfg.policy.history_length
                         )

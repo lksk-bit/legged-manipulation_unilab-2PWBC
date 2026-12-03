@@ -4,8 +4,8 @@ import numpy as np
 import torch
 from unilab.managers.command_manager import CommandTerm
 
-from legged_manipulation_unilab.algos.wbc2p.cuda_graph import CudaGraph
-from legged_manipulation_unilab.algos.wbc2p.geometry import (
+from legged_manipulation_unilab.algos.sharedwm.cuda_graph import CudaGraph
+from legged_manipulation_unilab.algos.sharedwm.geometry import (
     heading,
     multiply,
     rotate,

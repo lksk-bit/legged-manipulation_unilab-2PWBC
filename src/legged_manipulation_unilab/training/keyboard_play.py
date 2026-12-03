@@ -1,4 +1,4 @@
-"""MuJoCo keyboard controls and overlays for 2PWBC playback."""
+"""MuJoCo keyboard controls and overlays for SharedWM playback."""
 
 from __future__ import annotations
 
@@ -325,7 +325,7 @@ def record_rollout(session: Any, path: Path, duration: float) -> None:
     try:
         from imageio_ffmpeg import write_frames
     except ImportError as exc:
-        raise RuntimeError("Record with uv run --with imageio-ffmpeg 2pwbc-play ...") from exc
+        raise RuntimeError("Record with uv run --with imageio-ffmpeg sharedwm-play ...") from exc
 
     env = session.env
     env.set_autoreset(False)

@@ -1,17 +1,17 @@
-"""2PWBC runs the real GPU backend with its configured task contract."""
+"""SharedWM runs the real GPU backend with its configured task contract."""
 
 import numpy as np
 import pytest
 import torch
 
-from legged_manipulation_unilab.algos.wbc2p.bridge import TaskBridge
-from legged_manipulation_unilab.algos.wbc2p.learner import Learner
-from legged_manipulation_unilab.algos.wbc2p.replay import Replay
-from legged_manipulation_unilab.algos.wbc2p.task import Task
+from legged_manipulation_unilab.algos.sharedwm.bridge import TaskBridge
+from legged_manipulation_unilab.algos.sharedwm.learner import Learner
+from legged_manipulation_unilab.algos.sharedwm.replay import Replay
+from legged_manipulation_unilab.algos.sharedwm.task import Task
 from legged_manipulation_unilab.cli import compose_config
 from legged_manipulation_unilab.tasks.go2_arm import manager_env
 from legged_manipulation_unilab.tasks.l1_w_arm.rewards import L1WArmReward
-from legged_manipulation_unilab.training.wbc2p import (
+from legged_manipulation_unilab.training.sharedwm import (
     Collector,
     IterationMetrics,
     _make_env,
@@ -28,7 +28,7 @@ def test_mjwarp_control_and_randomization(robot, width, graph):
         pytest.skip("MJWarp requires CUDA")
     pytest.importorskip("mujoco_warp")
     pytest.importorskip("warp")
-    cfg = compose_config("wbc2p", "mjwarp", [
+    cfg = compose_config("sharedwm", "mjwarp", [
         f"training.cuda_graph={str(graph).lower()}",
         "env.domain_rand.enabled=true",
         "env.domain_rand.randomize_action_delay=true",
@@ -98,7 +98,7 @@ def test_cuda_graph_preserves_updates_on_resume(tmp_path):
     device = "cuda:0"
     checkpoint = None
     for run_number in (1, 2):
-        cfg = compose_config("wbc2p", "mjwarp", [
+        cfg = compose_config("sharedwm", "mjwarp", [
             "training.cuda_graph=true", "world_model.hidden_dims=[32,32]",
             "world_model.prediction_window=3", "world_model.batch_size=8",
             "policy.hidden_dims=[32,32]", "bptt.horizon=4", "bptt.batch_size=8",
@@ -170,7 +170,7 @@ def test_device_rewards_match_host_and_replay_clocks(robot, host_reward, monkeyp
     if not torch.cuda.is_available():
         pytest.skip("MJWarp requires CUDA")
     pytest.importorskip("mujoco_warp")
-    cfg = compose_config("wbc2p", "mjwarp", [], task=robot)
+    cfg = compose_config("sharedwm", "mjwarp", [], task=robot)
     env = _make_env(cfg, 4, collector_observations=True, device="cuda:0")
     try:
         env.set_autoreset(False)
@@ -245,7 +245,7 @@ def test_autoreset_replays_preserve_terminal_transition(robot):
     if not torch.cuda.is_available():
         pytest.skip("MJWarp requires CUDA")
     pytest.importorskip("mujoco_warp")
-    cfg = compose_config("wbc2p", "mjwarp", [
+    cfg = compose_config("sharedwm", "mjwarp", [
         "training.cuda_graph=true", "training.compile=false",
         "world_model.hidden_dims=[32,32]", "policy.hidden_dims=[32,32]",
     ], task=robot)

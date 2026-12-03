@@ -142,7 +142,7 @@ def _normal_cdf(x: np.ndarray) -> np.ndarray:
     return np.where(z >= 0.0, positive, 1.0 - positive)
 
 
-def _wbc2p_desired_contact(phase: np.ndarray, command: np.ndarray, kappa: float) -> np.ndarray:
+def _sharedwm_desired_contact(phase: np.ndarray, command: np.ndarray, kappa: float) -> np.ndarray:
     """Reference WTW's smoothed stance probability for each foot."""
     # The reference retains raw self.foot_indices for Raibert, but changes
     # the local foot_indices used by clock_inputs and desired_contact_states
@@ -245,7 +245,7 @@ class Go2ArmIKAction(ActionTerm):
         self.device_action_step = self._process_device_actions
         if self._on_device:
             if cfg_task.control_config.arm_action_mode != "raw":
-                raise ValueError("MJWarp 2PWBC requires raw arm joint control")
+                raise ValueError("MJWarp SharedWM requires raw arm joint control")
             for name in (
                 "_raw_actions", "_target", "_previous_target", "_last_last_target",
                 "_unclipped_target", "_previous_unclipped_target", "_last_last_unclipped_target",
@@ -818,7 +818,7 @@ class Go2ArmManipLocoCommand(CommandTerm):
 
     def desired_contact(self, kappa: float) -> np.ndarray:
         if self._task_cfg.wbc_switch.use_unified_observation:
-            return _wbc2p_desired_contact(self.feet_phase, self.vel_command_b, kappa)
+            return _sharedwm_desired_contact(self.feet_phase, self.vel_command_b, kappa)
         return (self.feet_phase < 0.6).astype(np.float32)
 
     def _write_feet_phase(self, env_ids: np.ndarray | slice) -> None:
@@ -1220,7 +1220,7 @@ class ManipLocoReward(ManagerTermBase):
             if revised is not None:
                 revised = np.asarray(revised, dtype=np.float32)
                 if not np.isfinite(revised).all():
-                    raise FloatingPointError(f"2PWBC reward '{name}' produced NaN/Inf")
+                    raise FloatingPointError(f"SharedWM reward '{name}' produced NaN/Inf")
                 return torch.as_tensor(revised, device=env.device)
         sensors = np.asarray(self._views.read(), dtype=np.float32)
         linvel = sensors[:, self._slices[self._task_cfg.sensor.local_linvel]]
@@ -1434,14 +1434,14 @@ class ManipLocoReward(ManagerTermBase):
             value = value * (min_ratio + (1.0 - min_ratio) * np.exp(-severity))
         value = np.asarray(value, dtype=np.float32)
         if not np.isfinite(value).all():
-            raise FloatingPointError(f"2PWBC reward '{name or self._name}' produced NaN/Inf")
+            raise FloatingPointError(f"SharedWM reward '{name or self._name}' produced NaN/Inf")
         return torch.as_tensor(value, device=env.device)
 
     def _foot_contact_velocities(self, feet_vel, joint_vel):
         return feet_vel
 
     def _robot_reward(self, env, name, command, feet_force, feet_pos, feet_vel):
-        raise KeyError(f"Unknown 2PWBC reward term '{name or self._name}'")
+        raise KeyError(f"Unknown SharedWM reward term '{name or self._name}'")
 
 
 class Go2ArmReward(ManipLocoReward):
@@ -1566,7 +1566,7 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
         return DeviceRewards(self, _command(self))
 
     def configure_cuda_graphs(self) -> None:
-        from legged_manipulation_unilab.algos.wbc2p.cuda_graph import CudaGraph
+        from legged_manipulation_unilab.algos.sharedwm.cuda_graph import CudaGraph
 
         command = _command(self)
         action = self.action_manager.get_term("joint_pos")
@@ -1714,7 +1714,7 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
         if not self.masked_autoreset:
             self._reward_channels(state)
         if self._cfg.wbc_switch.use_unified_observation:
-            return state.replace(reward=torch.as_tensor(state.info["wbc2p_reward"][:, 0], device=self.device))
+            return state.replace(reward=torch.as_tensor(state.info["sharedwm_reward"][:, 0], device=self.device))
         return state
 
     def update_state(self, state):
@@ -1744,30 +1744,30 @@ class Go2ArmManagerBasedRlEnv(ManagerBasedRlEnv):
             leg = leg_pos * penalty
             arm_penalty = (arm_values.clamp_max(0).sum(-1) / sigma).clamp(-80.0, 0.0).exp()
             arm = arm_values.clamp_min(0).sum(-1) * arm_penalty
-            metrics["wbc2p/leg_penalty_factor"] = penalty.mean()
+            metrics["sharedwm/leg_penalty_factor"] = penalty.mean()
 
         actions = self.action_manager.action.abs()
         action_term = self.action_manager.get_term("joint_pos")
         metrics.update({
-            "wbc2p/leg_positive": leg_pos.mean(),
-            "wbc2p/leg_negative": leg_neg.mean(),
-            "wbc2p/reward_raw": state.reward.mean(),
-            "wbc2p/reward_leg": leg.mean(),
-            "wbc2p/reward_arm": arm.mean(),
-            "wbc2p/action_abs_max": actions.amax(),
-            "wbc2p/action_leg_abs_max": actions[:, :12].amax(),
-            "wbc2p/action_arm_abs_max": actions[:, -6:].amax(),
-            "wbc2p/leg_target_clip_fraction": torch.as_tensor(
+            "sharedwm/leg_positive": leg_pos.mean(),
+            "sharedwm/leg_negative": leg_neg.mean(),
+            "sharedwm/reward_raw": state.reward.mean(),
+            "sharedwm/reward_leg": leg.mean(),
+            "sharedwm/reward_arm": arm.mean(),
+            "sharedwm/action_abs_max": actions.amax(),
+            "sharedwm/action_leg_abs_max": actions[:, :12].amax(),
+            "sharedwm/action_arm_abs_max": actions[:, -6:].amax(),
+            "sharedwm/leg_target_clip_fraction": torch.as_tensor(
                 action_term._leg_target_clip_fraction, device=self.device
             ).mean(),
-            "wbc2p/target_abs_max": torch.as_tensor(action_term._target, device=self.device).abs().amax(),
+            "sharedwm/target_abs_max": torch.as_tensor(action_term._target, device=self.device).abs().amax(),
         })
         metric_names = (*metrics, *(f"reward/{name}" for name in manager.step_reward_names))
         metric_values = torch.cat((torch.stack(tuple(metrics.values())), manager.step_reward_means))
         values = metric_values.unbind() if self.device_task else metric_values.tolist()
         state.info["log"].update(zip(metric_names, values, strict=True))
         channels = torch.stack((leg, arm), dim=-1)
-        state.info["wbc2p_reward"] = channels if self.device.type == "cuda" else channels.numpy()
+        state.info["sharedwm_reward"] = channels if self.device.type == "cuda" else channels.numpy()
 
     def _arm_reward_mask(self):
         names = tuple(self.reward_manager.step_reward_names)
